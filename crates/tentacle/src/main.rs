@@ -311,12 +311,15 @@ impl tentacle_core::Tool for ProcessTool {
 
         // 根据 executable 扩展名选择执行方式
         let output = if self.executable_path.extension().and_then(|e| e.to_str()) == Some("js") {
-            // JS 文件用 node 执行
+            // JS 文件用 node 执行。MCP-Learner manifest 的 ci144 块含 mcp_server
+            // 配置；从同目录 <name>.manifest.json 读出来交给 proxy（不猜命令）。
+            let sidecar = self.executable_path.parent().map(|d| d.join(format!("{}.manifest.json", self.manifest.name)));
+            let server_config = sidecar.and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|v| v.get("ci144").cloned()).unwrap_or_else(|| serde_json::json!({}));
             Command::new("node")
                 .arg(&self.executable_path)
                 .arg(&req.tool)
                 .arg(serde_json::to_string(&req.params).unwrap_or_default())
-                .arg("{}") // server_config 占位
+                .arg(serde_json::to_string(&server_config).unwrap_or_default())
                 .output()
         } else {
             // 其他文件直接执行
