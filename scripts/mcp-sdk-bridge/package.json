@@ -1,0 +1,9 @@
+{
+  "name": "helix-tentacle-mcp-sdk-bridge",
+  "private": true,
+  "type": "module",
+  "description": "Tentacle process-plugin bridge: call an MCP server via the official MCP SDK (no MCP-Learner)",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3"
+  }
+}

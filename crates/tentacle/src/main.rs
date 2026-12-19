@@ -97,7 +97,7 @@ async fn main() {
         for manifest in manifests {
             let executable_path = std::path::Path::new(dir).join(&manifest.executable);
             if executable_path.exists() {
-                let tool = ProcessTool::new(manifest, executable_path);
+                let tool = ProcessTool::new(manifest, executable_path, std::path::PathBuf::from(dir));
                 if let Err(e) = registry.register_tool(std::sync::Arc::new(tool)) {
                     warn!("工具注册失败: {}", e);
                 }
@@ -289,11 +289,13 @@ async fn run_http(registry: ToolRegistry, port: u16) {
 struct ProcessTool {
     manifest: tentacle_core::Manifest,
     executable_path: std::path::PathBuf,
+    /// Directory holding the *.manifest.json sidecars (not necessarily where executable lives).
+    plugin_dir: std::path::PathBuf,
 }
 
 impl ProcessTool {
-    fn new(manifest: tentacle_core::Manifest, executable_path: std::path::PathBuf) -> Self {
-        Self { manifest, executable_path }
+    fn new(manifest: tentacle_core::Manifest, executable_path: std::path::PathBuf, plugin_dir: std::path::PathBuf) -> Self {
+        Self { manifest, executable_path, plugin_dir }
     }
 }
 
@@ -313,7 +315,7 @@ impl tentacle_core::Tool for ProcessTool {
         let output = if self.executable_path.extension().and_then(|e| e.to_str()) == Some("js") {
             // JS 文件用 node 执行。MCP-Learner manifest 的 ci144 块含 mcp_server
             // 配置；从同目录 <name>.manifest.json 读出来交给 proxy（不猜命令）。
-            let sidecar = self.executable_path.parent().map(|d| d.join(format!("{}.manifest.json", self.manifest.name)));
+            let sidecar = Some(self.plugin_dir.join(format!("{}.manifest.json", self.manifest.name)));
             let server_config = sidecar.and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|v| v.get("ci144").cloned()).unwrap_or_else(|| serde_json::json!({}));
             Command::new("node")
                 .arg(&self.executable_path)
