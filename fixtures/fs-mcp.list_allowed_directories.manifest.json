@@ -1,0 +1,53 @@
+{
+  "name": "fs-mcp.list_allowed_directories",
+  "version": "0.1.0",
+  "description": "Returns the list of directories that this server is allowed to access. Subdirectories within these allowed directories are also accessible. Use this to understand which directories and their nested paths are available before trying to access files.",
+  "tags": [
+    "mcp",
+    "risk:low"
+  ],
+  "executable": "../scripts/mcp-sdk-bridge/mcp_sdk_proxy.js",
+  "integrity": {
+    "algorithm": "sha256",
+    "hash": "7080a8792d60f27fc5de59beda4edda95bb6c0a90b3587843710244a21f102be"
+  },
+  "parameters_schema": {
+    "properties": {},
+    "required": [],
+    "type": "object"
+  },
+  "security_level": "normal",
+  "permissions": {
+    "network": [],
+    "filesystem": [
+      "read"
+    ],
+    "execute": false
+  },
+  "ci144": {
+    "mcp_name": "list_allowed_directories",
+    "pfp_risk_level": "LOW",
+    "pfp_modality": "EXECUTIVE",
+    "requires_confirmation": false,
+    "risk_provenance": {
+      "origin": "declared",
+      "source": "fs-mcp#tool.annotations.readOnlyHint",
+      "trusted": false
+    },
+    "mcp_annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "mcp_server": {
+      "command": "node",
+      "args": [
+        "/Users/jason/Developer/Jasonmilk/helix-tentacle/scripts/mcp-sdk-bridge/node_modules/@modelcontextprotocol/server-filesystem/dist/index.js",
+        "/Users/jason/Developer/Jasonmilk/helix-tentacle/fixtures/mcp_files"
+      ],
+      "transport": "stdio"
+    }
+  },
+  "timeout_ms": 30000
+}

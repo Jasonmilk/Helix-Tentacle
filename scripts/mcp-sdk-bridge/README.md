@@ -17,3 +17,12 @@ Replacement for the retired MCP-Learner `mcp_proxy.js`: an MCP call through the 
 - Tested 2026-12-19: `@modelcontextprotocol/server-filesystem@2.5.0`, `read_text_file`
   succeeded through Tentacle; missing path returned isError → top-level `ok:false`.
   Not yet wired to Tuck-gated Anaphase (permission requires an explicit access rule).
+
+## Live fixtures added (2026-12-19)
+
+- `fixtures/fs-mcp.{read_text_file,list_directory,list_allowed_directories}.manifest.json`
+  expose only 3 **read-only** filesystem tools, allowed root `fixtures/mcp_files/`.
+- Their `ci144.mcp_server.args` point to this directory's installed
+  `@modelcontextprotocol/server-filesystem@2.5.0` dist entrypoint + the allowed root.
+- `~/.helix/tuck/access_rules.json` has explicit allow rules for these three names
+  (scope `anaphase`). No blanket allow, no write/delete tools exposed.

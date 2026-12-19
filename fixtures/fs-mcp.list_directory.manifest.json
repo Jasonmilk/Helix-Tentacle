@@ -1,0 +1,60 @@
+{
+  "name": "fs-mcp.list_directory",
+  "version": "0.1.0",
+  "description": "List the files and directories directly inside a path, each marked [FILE] or [DIR]. Use it to see what a directory contains; when you also need each entry's size or want entries sorted by size, use list_directory_with_sizes instead, and for a recursive view use directory_tree. Returns one line per entry. A symlink is marked [DIR] when it leads to a directory within the allowed directories, [FILE] otherwise. Only works within allowed directories.",
+  "tags": [
+    "mcp",
+    "risk:low"
+  ],
+  "executable": "../scripts/mcp-sdk-bridge/mcp_sdk_proxy.js",
+  "integrity": {
+    "algorithm": "sha256",
+    "hash": "7080a8792d60f27fc5de59beda4edda95bb6c0a90b3587843710244a21f102be"
+  },
+  "parameters_schema": {
+    "properties": {
+      "path": {
+        "description": "The directory to list. Absolute, or relative to an allowed directory; it must resolve inside the allowed directories.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "path"
+    ],
+    "type": "object"
+  },
+  "security_level": "normal",
+  "permissions": {
+    "network": [],
+    "filesystem": [
+      "read"
+    ],
+    "execute": false
+  },
+  "ci144": {
+    "mcp_name": "list_directory",
+    "pfp_risk_level": "LOW",
+    "pfp_modality": "EXECUTIVE",
+    "requires_confirmation": false,
+    "risk_provenance": {
+      "origin": "declared",
+      "source": "fs-mcp#tool.annotations.readOnlyHint",
+      "trusted": false
+    },
+    "mcp_annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "mcp_server": {
+      "command": "node",
+      "args": [
+        "/Users/jason/Developer/Jasonmilk/helix-tentacle/scripts/mcp-sdk-bridge/node_modules/@modelcontextprotocol/server-filesystem/dist/index.js",
+        "/Users/jason/Developer/Jasonmilk/helix-tentacle/fixtures/mcp_files"
+      ],
+      "transport": "stdio"
+    }
+  },
+  "timeout_ms": 30000
+}

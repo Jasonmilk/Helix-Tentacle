@@ -1,0 +1,72 @@
+{
+  "name": "fs-mcp.read_text_file",
+  "version": "0.1.0",
+  "description": "Read the complete contents of a file from the file system as text. Always decodes the file as UTF-8, whatever its extension or actual encoding: bytes that are not valid UTF-8 come back as the replacement character U+FFFD, not as an error. To get the exact bytes of a binary file or a file in another encoding, use read_media_file, which returns them as base64. Use this tool when you need to examine the contents of a single file. Use the 'head' parameter to read only the first N lines of a file, or the 'tail' parameter to read only the last N lines of a file. Only works within allowed directories.",
+  "tags": [
+    "mcp",
+    "risk:low"
+  ],
+  "executable": "../scripts/mcp-sdk-bridge/mcp_sdk_proxy.js",
+  "integrity": {
+    "algorithm": "sha256",
+    "hash": "7080a8792d60f27fc5de59beda4edda95bb6c0a90b3587843710244a21f102be"
+  },
+  "parameters_schema": {
+    "properties": {
+      "head": {
+        "description": "If provided, returns only the first N lines of the file",
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "path": {
+        "description": "The file to read as text. Absolute, or relative to an allowed directory; it must resolve inside the allowed directories.",
+        "type": "string"
+      },
+      "tail": {
+        "description": "If provided, returns only the last N lines of the file",
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "path"
+    ],
+    "type": "object"
+  },
+  "security_level": "normal",
+  "permissions": {
+    "network": [],
+    "filesystem": [
+      "read"
+    ],
+    "execute": false
+  },
+  "ci144": {
+    "mcp_name": "read_text_file",
+    "pfp_risk_level": "LOW",
+    "pfp_modality": "EXECUTIVE",
+    "requires_confirmation": false,
+    "risk_provenance": {
+      "origin": "declared",
+      "source": "fs-mcp#tool.annotations.readOnlyHint",
+      "trusted": false
+    },
+    "mcp_annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "mcp_server": {
+      "command": "node",
+      "args": [
+        "/Users/jason/Developer/Jasonmilk/helix-tentacle/scripts/mcp-sdk-bridge/node_modules/@modelcontextprotocol/server-filesystem/dist/index.js",
+        "/Users/jason/Developer/Jasonmilk/helix-tentacle/fixtures/mcp_files"
+      ],
+      "transport": "stdio"
+    }
+  },
+  "timeout_ms": 30000
+}
