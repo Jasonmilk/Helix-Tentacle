@@ -1,12 +1,12 @@
 {
   "name": "weather",
   "version": "1.0.0",
-  "description": "current + today weather via wttr.in (free, zero-key, trimmed output, deterministic)",
+  "description": "current + today weather: Open-Meteo geocoding then wttr.in by explicit coordinates (free, zero-key, trimmed output)",
   "author": "CommonIntents",
   "executable": "weather.js",
   "integrity": {
     "algorithm": "sha256",
-    "hash": "5deaf0e95209479499f7888bc78a3f77ae147b9265085433e477b5cec8baae16"
+    "hash": "a5dca4d5d0b8560c7d5af89ace2718832d478a80d7ed7bd15c6a91d252913bbb"
   },
   "parameters_schema": {
     "type": "object",
