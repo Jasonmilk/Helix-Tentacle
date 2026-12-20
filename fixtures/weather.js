@@ -19,8 +19,16 @@ if (!city || city.length > 60 || !/^[A-Za-z0-9\u4e00-\u9fa5\s,.\-]+$/.test(city)
 const curl = (url) => execFileSync('curl', ['-sL', '--max-time', '20', '-A', 'curl/8', url]).toString();
 let geo;
 try {
-  const g = JSON.parse(curl('https://geocoding-api.open-meteo.com/v1/search?name=' + encodeURIComponent(city) + '&count=1&language=zh&format=json'));
-  geo = g.results && g.results[0];
+  const variants = [city];
+  if (/^[\u4e00-\u9fa5]+$/.test(city)) {
+    if (/[市县区旗盟]$/.test(city)) variants.push(city.replace(/[市县区旗盟]$/, ''));
+    else variants.push(city + '市');
+  }
+  for (const name of variants) {
+    const g = JSON.parse(curl('https://geocoding-api.open-meteo.com/v1/search?name=' + encodeURIComponent(name) + '&count=1&language=zh&format=json'));
+    geo = g.results && g.results[0];
+    if (geo) break;
+  }
 } catch (e) {
   console.log(JSON.stringify({ ok: false, error: 'weather geocoding unavailable: ' + String(e.message || e) }));
   process.exit(0);
@@ -47,7 +55,6 @@ try {
     ok: true,
     weather: {
       city: place,
-      resolved_area: resolved,
       obs: cc.localObsDateTime || '',
       now: {
         t: cc.temp_C + 'C',

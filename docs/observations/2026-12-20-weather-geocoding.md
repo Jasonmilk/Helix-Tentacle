@@ -22,3 +22,10 @@ wttr.in 对含糊地名（`广州` 或 `Guangzhou`）会按调用者出口 IP �
 - 经 Anaphase → Tentacle 实跑 prompt：`请用 weather 工具查广州今天的天气...` →
   tool/call args `{"city":"广州"}`、result ok=true city 广州；回复 10°C。
 - 不存在城市 `不存在的城市xyz` → ok:false city not found（不再给 IP 默认城市）。
+
+## 后续（同日）：汕头仍 not found
+
+Open-Meteo 对「汕头」直查返回 0 条（`汕头市` 有），所以 city 原文不带「市」时失败。
+补：中文 city 若直查空，再试加「市」；带 市/县/区/旗/盟 的也试去后缀。
+并去掉 `resolved_area`（wttr 坐标 nearest 对汕头给 Changxiacun，虽在汕头但会误导模型）。
+验证：汕头 → `汕头市, 广东, 中国`，15°C（最高16/最低9）；汕头市同上；广州仍正确。

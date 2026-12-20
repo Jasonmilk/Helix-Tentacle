@@ -6,7 +6,7 @@
   "executable": "weather.js",
   "integrity": {
     "algorithm": "sha256",
-    "hash": "a5dca4d5d0b8560c7d5af89ace2718832d478a80d7ed7bd15c6a91d252913bbb"
+    "hash": "3dc1e81532705022470c4cbab780703c8ab5abdfcbab59eb2248e603d5cdcb0a"
   },
   "parameters_schema": {
     "type": "object",
