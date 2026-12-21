@@ -1,12 +1,12 @@
 {
   "name": "web_search",
   "version": "1.0.0",
-  "description": "web search via Bing HTML endpoint, top-N results (deterministic, read-only)",
+  "description": "web search via DuckDuckGo Lite HTML endpoint, top-N results (deterministic, read-only)",
   "author": "CommonIntents",
   "executable": "web_search.js",
   "integrity": {
     "algorithm": "sha256",
-    "hash": "ee8f7665cce6f18140a59b804766a07c6aa9fc86c47129f9d73b19e1dd0f0931"
+    "hash": "5d9294895fbc302c645bb187fa3e98da9fa8ca888b8ad7badd923ba9ebd37e89"
   },
   "parameters_schema": {
     "type": "object",
