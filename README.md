@@ -15,14 +15,14 @@ Tentacle is a "blade" — independent, composable, self-describing (Manifest). I
 - **Self-describing**: every tool carries a complete Manifest (declaration separated from executor, SHA-256 cryptographically bound)
 - **Identity flow**: credential label flow (`identity_label`); no plaintext credential stored
 - **Progressive foraging**: information-gain evaluator + seen-entropy bloom filter; stops at information saturation
-- **Sandbox security**: integrity verification / permission declaration / runtime isolation / automatic redaction / orphan-sandbox defense
+- **Sandbox security**: integrity verification / runtime isolation / automatic redaction / orphan-sandbox defense (manifest `permissions` declarations are not yet a mandatory security boundary — SD-03/SD-05 remain **OPEN**; see below)
 - **Optional consensus**: dynamic consensus adaptation (Standalone terminal confirm / Helix CAP / MCP callback)
 
 ## Branches
 
 | Branch | Content | Status |
 |---|---|---|
-| **`rs`** (current) | Rust rebuild, governed by phyt-DNA methodology | **P6 ecosystem integration in progress (M1.5 grpc+fixture done)** (153 tests) |
+| **`rs`** (current) | Rust rebuild, governed by phyt-DNA methodology | **P6 ecosystem integration in progress (M1.5 grpc+fixture done; unified runtime loader 2026-12-30)** (164 tests passing) |
 | **`main`** | early Python version | **kept as philosophical history reference** (history never deleted, loaded on demand) |
 
 ## Stage Overview
@@ -63,6 +63,22 @@ Tentacle is a "blade" — independent, composable, self-describing (Manifest). I
 | Unified resource limits | ✅ | ResourceLimiter trait, five-dimension quotas (memory/CPU/FD/timeout/output), WASM/JS sandbox integration |
 | Observability | ✅ | MetricsCollector trait + InMemoryMetrics, Prometheus /metrics endpoint, automatic metric recording per tool execution |
 
+## Plugin Execution Runtime & Explicit Trust Layer (2026-12-30)
+
+The main `tentacle` binary now wires in `tentacle-tools::RuntimeLoader` once at startup; stdio, HTTP and gRPC all execute the same loaded `ToolRegistry` (no per-transport bypass):
+
+| Plugin kind | Default path | Notes |
+|---|---|---|
+| `.wasm` | Unified runtime: `WasmTool` + `WasmSandbox` (`route=unified-runtime runtime=wasm`) | Integrity checked before load; sandbox unavailable/load failure → named reject, never process fallback |
+| Sandbox-dialect `.js` | Unified runtime: `RuntimeJsTool` + `JsSandbox` (`route=unified-runtime runtime=js-sandbox`) | Params injected as `__tentacle_params__`; script returns JSON; works in-process, no Node |
+| Legacy Node/CommonJS `.js` or other external executable | **Named reject by default** (`runtime_rejected`, reason `legacy_node_script` / `unsupported_executable_extension`) | Manifest stays discoverable/indexed; never spawned |
+| Same legacy tool explicitly listed via `--trust-layer <TOOL>` (repeatable, default empty) | Explicit trust layer: `TrustedProcessTool` (`route=trust-layer`) | Startup logs members/reason (`trust-layer 成员 tool=... reason=...`), execution logs `[trust-layer] execute ...`; **not a sandbox** and does not enforce permissions |
+
+- **No silent fallback**: unified runtime unavailable / load failure / execution failure returns a named error (`runtime_unavailable`, `runtime_load_failed`, `runtime_js_sandbox`, …) and never retries through `ProcessTool`/Node. Trust-layer routing is decided statically before loading, not after a loader failure.
+- **Current fixture dispositions**: `calc`, `numbers`, `rate` are sandbox-JS plugins (`calc` is pure-JS arithmetic, no `python3`); `weather`, `web_search`, `fs-mcp.*` remain legacy Node scripts — discoverable/indexed, **named reject by default** (opt-in via `--trust-layer <name>` only).
+- **SD-03 / SD-05 remain OPEN**: this change does not implement permission-declaration enforcement (`network`/`filesystem`/`execute`/resource quotas as mandatory boundaries), default-deny permission policy, Critical consensus, or Tuck caller authentication. The trust layer ignores those declarations; `fs-mcp.*` still declares `execute:false`/read-only filesystem while its legacy Node bridge is not run unless explicitly trusted.
+- See `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md` and `docs/spec/safety.md`.
+
 ## Ecosystem Alignment Chain
 
 ```
@@ -98,20 +114,13 @@ cargo test -p tentacle-integration-tests
 # run performance benchmarks
 cargo bench --package tentacle-benchmarks
 
-# build the main binary (workspace root; the main bin needs no feature flags —
-# fixture plugins are executed out-of-process via `node`, see crates/tentacle)
+# build the main binary (includes tentacle-tools RuntimeLoader + wasmtime/QuickJS runtimes)
 cargo build --release
 
-# build the tool-kit crate WITH its optional features (forager / scraper /
-# bloom live in crates/tentacle-tools, not in the main bin):
+# build the tool-kit crate WITH optional features (forager / scraper / bloom):
 #   bloom  = seen-entropy Bloom filter for the forager
-#   js     = JS tool execution inside tentacle-tools (experimental)
-#   wasm   = WASM tool execution inside tentacle-tools (experimental)
 #   scraper= HTTP client + targeted scraper + progressive foraging
-# NOTE (2026-09-16): the main `tentacle` binary does NOT depend on
-# tentacle-tools, so `--features runtime,scraper,bloom` at the workspace root
-# only affects crates that actually declare them. The fixtures in ./fixtures/
-# are executed as external `node` processes and need none of these features.
+#   runtime= wasm + js runtime loader (already enabled by the main `tentacle` binary)
 cargo build --release -p tentacle-tools --features runtime,scraper,bloom
 
 # STDIO mode (zero-config local use)
@@ -122,7 +131,11 @@ echo '{"tool":"mock","params":{"input":"test"}}' | ./target/release/tentacle
 # endpoints: GET /v1/manifest, GET /metrics, POST /v1/tools/{name}/execute
 
 # specify plugin directory
-./target/release/tentacle --transport stdio --plugins-dir ./plugins
+./target/release/tentacle --transport stdio --plugins-dir ./fixtures
+
+# legacy Node/external executable fixtures are named-rejected by default;
+# opt in explicitly (audited; not a sandbox — SD-03/SD-05 OPEN):
+./target/release/tentacle --transport stdio --plugins-dir ./fixtures --trust-layer weather
 ```
 
 ## Document Navigation

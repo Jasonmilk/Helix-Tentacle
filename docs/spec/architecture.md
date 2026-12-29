@@ -46,6 +46,12 @@ plugins/
 2. 执行 → 返回 `ToolOutput` / 流式 `Stream<Item=OutputChunk>`
 3. 返回后立即卸载运行时，释放所有资源
 
+### 3.2.1 主二进制统一执行 runtime/loader（2026-12-30）
+- `crates/tentacle/src/main.rs` 启动时调用 `tentacle_tools::RuntimeLoader`，一次扫描/校验/注册；stdio、HTTP、gRPC 共享同一个 `ToolRegistry` 与 `Tool` trait 执行路径。
+- 路由：`.wasm` → `WasmTool`/`WasmSandbox`（`route=unified-runtime runtime=wasm`）；沙箱方言 `.js` → `RuntimeJsTool`/`JsSandbox`（`route=unified-runtime runtime=js-sandbox`，参数注入 `__tentacle_params__`）；legacy Node/外部执行体默认注册 `RejectedTool`（`route=named-reject`，错误 `runtime_rejected`），仅显式 `--trust-layer <TOOL>` 才注册 `TrustedProcessTool`（`route=trust-layer`，审计日志可查）。信任层不是 loader 失败后的 fallback。
+- 统一 runtime 不可用/加载失败/执行失败返回具名错误，不回落 ProcessTool/外部进程。
+- 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md`；SD-03/SD-05 仍 OPEN，权限声明强制/默认拒绝策略/Critical 共识/调用方认证不在本次范围。
+
 ### 3.3 渐进式觅食评估器（T07）
 ```rust
 pub struct ForagingEvaluator {
@@ -89,10 +95,11 @@ pub struct ForagingEvaluator {
 | 场景 | 行为 |
 |---|---|
 | 插件目录不可用 | 索引为空，仅内置工具 |
-| WASM 未编译 | WASM 插件跳过，不影响其他 |
+| WASM/JS 沙箱未初始化或加载失败 | 该工具注册为 `RejectedTool` 具名拒绝（`runtime_unavailable`/`runtime_load_failed`），不回落外部进程 |
+| 旧 Node/外部执行体未列入 `--trust-layer` | `runtime_rejected` 具名拒绝，manifest 仍可发现/索引 |
 | 传输层端口冲突 | 仅该传输层不可用 |
-| 共识服务不可达 | Helix 模式拒绝 Critical（503）；Standalone 终端确认 |
-| 安全策略缺失 | 默认严格策略（deny_all） |
+| 权限声明/默认策略（设计目标） | **SD-03 OPEN：尚未强制实现**，不得视作已生效安全边界 |
+| Critical 共识 / 调用方认证（设计目标） | **SD-05 OPEN：尚未完成** |
 | Manifest 校验失败 | 拒绝该工具，不影响已注册 |
 
 ---

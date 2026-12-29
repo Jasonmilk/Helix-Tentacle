@@ -1,12 +1,12 @@
 {
   "name": "rate",
   "version": "1.0.0",
-  "description": "fixture tool returning a numerator/denominator pair (deterministic, MET/UNMET parameterized)",
+  "description": "fixture tool (tentacle JS sandbox) returning a numerator/denominator pair (deterministic, MET/UNMET parameterized)",
   "author": "CommonIntents",
   "executable": "rate.js",
   "integrity": {
     "algorithm": "sha256",
-    "hash": "b396689c09f3cbac967e00d1b79baa4c1d3eeb84e8c93fafa40250fdf449c543"
+    "hash": "8230222eeabf6f63276146120934ec7f45e2703cd6642e8075fbe3e49354b7f2"
   },
   "parameters_schema": {
     "type": "object",

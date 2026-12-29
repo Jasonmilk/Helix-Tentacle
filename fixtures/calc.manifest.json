@@ -1,12 +1,12 @@
 {
   "name": "calc",
   "version": "1.0.0",
-  "description": "safe arithmetic evaluation via python (whitelist-validated, deterministic)",
+  "description": "safe arithmetic evaluation in the tentacle JS sandbox (whitelist-validated, deterministic)",
   "author": "CommonIntents",
   "executable": "calc.js",
   "integrity": {
     "algorithm": "sha256",
-    "hash": "3f5fc63e1431ed6b1afe616e1445878d74012d922a1c84137816d987d91f364a"
+    "hash": "1fdddd7638f5db29e9ea0381e47d2fbfe6eb6139114c52b079375b99a9223bac"
   },
   "parameters_schema": {
     "type": "object",

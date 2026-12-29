@@ -63,6 +63,10 @@ impl Tool for WasmTool {
     }
 
     fn execute(&self, _req: ExecutionRequest) -> Result<ToolOutput, ToolError> {
+        eprintln!(
+            "[runtime] execute tool={} route=unified-runtime runtime=wasm",
+            self.manifest.name
+        );
         let timeout_ms = self.manifest.timeout_ms as u64;
         let output = self
             .sandbox

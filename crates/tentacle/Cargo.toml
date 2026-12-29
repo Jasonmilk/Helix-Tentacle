@@ -10,6 +10,9 @@ path = "src/main.rs"
 
 [dependencies]
 tentacle-core = { path = "../tentacle-core" }
+tentacle-tools = { path = "../tentacle-tools", features = ["runtime"] }
+tentacle-js = { path = "../tentacle-js", features = ["runtime"] }
+tentacle-wasm = { path = "../tentacle-wasm", features = ["runtime"] }
 tentacle-transport-http = { path = "../tentacle-transport-http" }
 tentacle-transport-grpc = { path = "../tentacle-transport-grpc" }
 tonic = "0.12"

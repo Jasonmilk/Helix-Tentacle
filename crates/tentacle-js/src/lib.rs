@@ -67,6 +67,7 @@ pub enum JsError {
 #[cfg(feature = "runtime")]
 struct JsTask {
     code: String,
+    params_json: String,
     timeout_ms: u64,
     result_tx: mpsc::Sender<Result<JsOutput, JsError>>,
     cancel: Arc<AtomicBool>,
@@ -182,7 +183,14 @@ impl JsSandbox {
                         let cancel = task.cancel.clone();
                         let result_tx = task.result_tx.clone();
                         context.with(|ctx| {
-                            match ctx.eval::<rquickjs::Value, _>(task.code.as_str()) {
+                            let eval_result = match ctx.json_parse(task.params_json.as_str()) {
+                                Ok(params) => match ctx.globals().set("__tentacle_params__", params) {
+                                    Ok(()) => ctx.eval::<rquickjs::Value, _>(task.code.as_str()).map_err(|e| e.to_string()),
+                                    Err(e) => Err(e.to_string()),
+                                },
+                                Err(e) => Err(e.to_string()),
+                            };
+                            match eval_result {
                                 Ok(value) => {
                                     let string = if let Some(s) = value.as_string() {
                                         s.to_string().unwrap_or_default()
@@ -205,8 +213,7 @@ impl JsSandbox {
                                     };
                                     let _ = result_tx.send(Ok(JsOutput { value: string }));
                                 }
-                                Err(e) => {
-                                    let err_msg = e.to_string();
+                                Err(err_msg) => {
                                     if cancel.load(Ordering::Relaxed) {
                                         let _ = result_tx.send(Err(JsError::Timeout));
                                     } else if err_msg.contains("memory")
@@ -313,12 +320,41 @@ impl JsSandbox {
         self.execute_with_quota(js_code, _manifest, &quota)
     }
 
+    /// 执行 JS 代码并把请求参数注入沙箱全局 `__tentacle_params__`。
+    ///
+    /// 统一 runtime/loader 的沙箱 JS 插件通过这个入口接收 `ExecutionRequest.params`；
+    /// 仍运行在同一个 QuickJS 沙箱（无 require/process/文件/网络 API）。
+    pub fn execute_with_params(
+        &self,
+        js_code: &str,
+        manifest: &Manifest,
+        timeout_ms: u64,
+        params: &serde_json::Value,
+    ) -> Result<JsOutput, JsError> {
+        let mut quota = self.default_quota.clone();
+        if timeout_ms > 0 {
+            quota.timeout_ms = timeout_ms;
+        }
+        let params_json = serde_json::to_string(params).unwrap_or_else(|_| "{}".to_string());
+        self.execute_with_quota_params(js_code, manifest, &quota, &params_json)
+    }
+
     /// 执行 JS 代码（带自定义资源配额，P5-T2）
     pub fn execute_with_quota(
         &self,
         js_code: &str,
+        manifest: &Manifest,
+        quota: &tentacle_core::ResourceQuota,
+    ) -> Result<JsOutput, JsError> {
+        self.execute_with_quota_params(js_code, manifest, quota, "{}")
+    }
+
+    fn execute_with_quota_params(
+        &self,
+        js_code: &str,
         _manifest: &Manifest,
         quota: &tentacle_core::ResourceQuota,
+        params_json: &str,
     ) -> Result<JsOutput, JsError> {
         #[cfg(feature = "runtime")]
         {
@@ -342,6 +378,7 @@ impl JsSandbox {
             };
             let task = JsTask {
                 code: js_code.to_string(),
+                params_json: params_json.to_string(),
                 timeout_ms: effective_timeout,
                 result_tx,
                 cancel: cancel.clone(),
@@ -377,7 +414,7 @@ impl JsSandbox {
 
         #[cfg(not(feature = "runtime"))]
         {
-            let _ = (js_code, _manifest, quota);
+            let _ = (js_code, _manifest, quota, params_json);
             Err(JsError::Runtime(
                 "runtime feature 未启用，请使用 --features runtime 编译".to_string(),
             ))
@@ -413,6 +450,21 @@ mod tests {
         let manifest = Manifest::default();
         let output = sandbox.execute("1 + 2", &manifest, 5000).unwrap();
         assert_eq!(output.value, "3");
+    }
+
+    #[test]
+    fn test_js_execute_with_params() {
+        let sandbox = JsSandbox::default();
+        let manifest = Manifest::default();
+        let output = sandbox
+            .execute_with_params(
+                "globalThis.__tentacle_params__.x + globalThis.__tentacle_params__.y",
+                &manifest,
+                5000,
+                &serde_json::json!({"x": 2, "y": 3}),
+            )
+            .unwrap();
+        assert_eq!(output.value, "5");
     }
 
     #[test]

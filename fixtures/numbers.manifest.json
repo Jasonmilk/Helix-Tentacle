@@ -1,12 +1,12 @@
 {
   "name": "numbers",
   "version": "1.0.0",
-  "description": "fixture tool returning a numeric series (deterministic, MET/UNMET parameterized)",
+  "description": "fixture tool (tentacle JS sandbox) returning a numeric series (deterministic, MET/UNMET parameterized)",
   "author": "CommonIntents",
   "executable": "numbers.js",
   "integrity": {
     "algorithm": "sha256",
-    "hash": "d07e3d842e0e9490137ff884245d57fc48812fedbce264216be524e27222c89a"
+    "hash": "8ce6bda3f0674b6cc4e5e8c724c8ca323ae717ab8a37efb037a0a2d6f2c5dc0e"
   },
   "parameters_schema": {
     "type": "object",

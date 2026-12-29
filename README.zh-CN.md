@@ -15,14 +15,14 @@ Tentacle 是一把"刀"——独立、可组合、自带说明书（Manifest）�
 - **自带说明书**：每个工具携带完整 Manifest（声明与执行体分离，SHA-256 密码学绑定）
 - **身份流转**：凭证标签流转（`identity_label`），不存储任何明文凭证
 - **渐进式觅食**：信息增益评估器 + 已见熵布隆过滤器，信息饱和即止
-- **沙箱安全**：完整性校验/权限声明/运行时隔离/自动脱敏/孤儿沙箱防御
+- **沙箱安全**：完整性校验/运行时隔离/自动脱敏/孤儿沙箱防御（Manifest `permissions` 声明尚未成为强制安全边界——SD-03/SD-05 仍 **OPEN**，见下）
 - **共识可选**：动态共识适配（Standalone 终端确认 / Helix CAP / MCP 回调）
 
 ## 分支说明
 
 | 分支 | 内容 | 状态 |
 |---|---|---|
-| **`rs`**（当前） | Rust 重构版，phyt-DNA 方法论治理 | **P6 生态联调进行中（M1.5 grpc+fixture 完成）**（153 tests） |
+| **`rs`**（当前） | Rust 重构版，phyt-DNA 方法论治理 | **P6 生态联调进行中（M1.5 grpc+fixture 完成；统一 runtime loader 2026-12-30）**（164 tests 通过） |
 | **`main`** | 早期 Python 版 | **保留为哲学历史参考**（历史永不删除，按需加载） |
 
 ## 阶段总览
@@ -63,6 +63,22 @@ Tentacle 是一把"刀"——独立、可组合、自带说明书（Manifest）�
 | 统一资源限制 | ✅ | ResourceLimiter trait，五维配额（内存/CPU/FD/超时/输出），WASM/JS 沙箱集成 |
 | 可观测性 | ✅ | MetricsCollector trait + InMemoryMetrics，Prometheus /metrics 端点，工具执行自动指标记录 |
 
+## 插件执行 runtime 与显式信任层（2026-12-30）
+
+主二进制 `tentacle` 启动时统一接入 `tentacle-tools::RuntimeLoader`；stdio / HTTP / gRPC 三种传输执行同一个已加载的 `ToolRegistry`：
+
+| 插件类型 | 默认路径 | 说明 |
+|---|---|---|
+| `.wasm` | 统一 runtime：`WasmTool` + `WasmSandbox`（`route=unified-runtime runtime=wasm`） | 加载前校验完整性；沙箱不可用/加载失败 → 具名拒绝，绝不回落外部进程 |
+| 沙箱方言 `.js` | 统一 runtime：`RuntimeJsTool` + `JsSandbox`（`route=unified-runtime runtime=js-sandbox`） | 参数注入 `__tentacle_params__`，脚本返回 JSON；进程内执行，无 Node |
+| 旧 Node/CommonJS `.js` 或其他外部执行体 | 默认**具名拒绝**（`runtime_rejected`，原因 `legacy_node_script` / `unsupported_executable_extension`） | Manifest 仍可发现/索引；绝不启动进程 |
+| 上述旧执行体由 `--trust-layer <TOOL>` 显式列名（可重复，默认空） | 显式信任层：`TrustedProcessTool`（`route=trust-layer`） | 启动日志列出成员与理由（`trust-layer 成员 tool=... reason=...`），执行日志 `[trust-layer] execute ...`；**不是沙箱**，不做权限强制 |
+
+- **禁止静默回落**：统一 runtime 不可用/加载失败/执行失败均返回具名错误（`runtime_unavailable`、`runtime_load_failed`、`runtime_js_sandbox` 等）并失败结束，不尝试 ProcessTool/Node 兜底；信任层在加载前静态判定，不是 loader 失败后的 fallback。
+- **当前 fixtures 处置**：`calc`/`numbers`/`rate` 已迁移为沙箱 JS（`calc` 为纯 JS 算术，无 `python3` 依赖）；`weather`/`web_search`/`fs-mcp.*` 保持 legacy Node，仍可发现/索引，默认**具名拒绝**（仅显式 `--trust-layer <name>` 才走信任层）。
+- **SD-03 / SD-05 仍 OPEN**：本次未实现权限声明（`network`/`filesystem`/`execute`/资源限制）强制、默认拒绝权限策略、Critical 共识或 Tuck 调用方认证；信任层不执行这些声明；`fs-mcp.*` 仍声明 `execute:false`/只读文件系统，其旧 Node 桥只有显式信任时才运行。
+- 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md` 与 `docs/spec/safety.md`。
+
 ## 生态对齐链
 
 ```
@@ -98,8 +114,11 @@ cargo test -p tentacle-integration-tests
 # 运行性能基准测试
 cargo bench --package tentacle-benchmarks
 
-# 构建（按需启用 feature）
-cargo build --release --features runtime,scraper,bloom
+# 构建主二进制（已包含 tentacle-tools RuntimeLoader 与 wasmtime/QuickJS 运行时）
+cargo build --release
+
+# 构建工具套件 crate 的可选 feature（bloom / scraper / runtime）
+cargo build --release -p tentacle-tools --features runtime,scraper,bloom
 
 # STDIO 模式（零配置本地使用）
 echo '{"tool":"mock","params":{"input":"test"}}' | ./target/release/tentacle
@@ -109,7 +128,10 @@ echo '{"tool":"mock","params":{"input":"test"}}' | ./target/release/tentacle
 # 端点: GET /v1/manifest, GET /metrics, POST /v1/tools/{name}/execute
 
 # 指定插件目录
-./target/release/tentacle --transport stdio --plugins-dir ./plugins
+./target/release/tentacle --transport stdio --plugins-dir ./fixtures
+
+# 旧 Node/外部执行体 fixtures 默认具名拒绝；只有显式登记才走信任层（审计日志可查；非沙箱）
+./target/release/tentacle --transport stdio --plugins-dir ./fixtures --trust-layer weather
 ```
 
 ## 文档导航

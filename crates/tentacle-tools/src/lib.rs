@@ -12,6 +12,8 @@ pub mod wasm_tool;
 #[cfg(feature = "js")]
 pub mod js_tool;
 pub mod loader;
+#[cfg(feature = "runtime")]
+pub mod runtime_loader;
 #[cfg(feature = "scraper")]
 pub mod targeted_scraper;
 
@@ -20,5 +22,10 @@ pub use wasm_tool::WasmTool;
 #[cfg(feature = "js")]
 pub use js_tool::JsTool;
 pub use loader::PluginLoader;
+#[cfg(feature = "runtime")]
+pub use runtime_loader::{
+    RejectedTool, RuntimeJsTool, RuntimeLoadEntry, RuntimeLoadReport, RuntimeLoader, RuntimeRoute,
+    TrustedProcessEntry, TrustedProcessTool,
+};
 #[cfg(feature = "scraper")]
 pub use targeted_scraper::TargetedScraper;

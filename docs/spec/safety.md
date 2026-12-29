@@ -2,6 +2,14 @@
 > **来源**：Tentacle 工程白皮书 v3.4 第六部分提炼
 > **性质**：Tentacle 的安全设计——内建、可配置、对所有传输层生效
 
+> **当前实现状态（2026-12-30 · Foundation 第 3 单）**
+>
+> - 主二进制已统一走 `tentacle-tools::RuntimeLoader`：`.wasm` → `WasmTool` + `WasmSandbox`；沙箱方言 `.js` → `RuntimeJsTool` + `JsSandbox`（参数 `__tentacle_params__`，返回 JSON）；stdio/http/grpc 共用同一 registry。
+> - 旧 Node/CommonJS 或外部可执行体：默认注册 `RejectedTool`，执行返回具名 `runtime_rejected` 错误（仍保留 manifest 发现/索引）；只有操作者显式 `--trust-layer <TOOL>` 登记才注册 `TrustedProcessTool`（启动/执行日志含 `route=trust-layer` / `[trust-layer]`，理由为 operator opt-in）。信任层不是 loader 失败后的 fallback，也不是沙箱。
+> - 统一 runtime 不可用/加载失败/执行失败一律具名失败结束，**不会**回落到 ProcessTool/外部进程。
+> - **SD-03 / SD-05 仍未关闭**：下文“权限声明/安全策略引擎/动态共识”等属于设计目标，不等于当前已强制实现。Manifest `permissions`（network/filesystem/execute/资源限制）尚未成为强制安全边界，默认拒绝权限策略、Critical 共识、Tuck 调用方认证均未完成；`fs-mcp.*` 声明的 `execute:false`/只读文件系统目前不被该路径强制。
+> - 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md`。
+
 ## 一、安全层总览
 
 安全内建，不依赖任何外部系统，任何调用者均可受益。
@@ -22,7 +30,7 @@
 ### 2.1 完整性校验
 注册工具时计算实际执行体 SHA-256，与 Manifest `integrity.hash` 比对。不一致 → 拒绝注册 + 告警。
 
-### 2.2 权限声明
+### 2.2 权限声明（设计目标；SD-03 仍 OPEN，尚未强制）
 ```json
 {
   "permissions": {
@@ -35,7 +43,7 @@
 }
 ```
 
-### 2.3 协程沙箱（四修正 3）
+### 2.3 协程沙箱（四修正 3；主二进制统一 runtime 走 WASM/JS 沙箱，旧外部执行体默认具名拒绝或显式信任层）
 - **JS**：固定 worker 池（绑定物理核）+ QuickJS 多 context 协程调度；`set_interrupt_handler` + `AtomicBool` + `CancellationToken` → 协程级协作终止；`JS_SetMemoryLimit` 限内存；移除 require/import 和文件/网络 API。**不在端侧开 OS 线程**
 - **WASM**：wasmtime，按权限配置 WASI，`epoch_deadline` 超时强制终止
 - **命令**：默认编译期禁用（`no-native-commands`），启用时 `nobody` 用户 + ulimit + 可选 chroot

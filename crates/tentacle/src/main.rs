@@ -17,7 +17,10 @@ use tentacle_core::{
     registry::ToolRegistry,
     tool::{ExecutionRequest, ToolOutput},
 };
+use tentacle_js::JsSandbox;
+use tentacle_tools::{RuntimeLoader, TrustedProcessEntry};
 use tentacle_transport_http::{router, AppState};
+use tentacle_wasm::WasmSandbox;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -44,6 +47,13 @@ struct Args {
     /// 共识模式：noop 或 interactive（默认 noop）
     #[arg(long, default_value = "noop")]
     consensus: String,
+
+    /// 显式信任层：允许指定工具走旧外部进程路径（可重复，默认无成员）
+    ///
+    /// 仅对静态分类为 legacy 的外部执行体生效；`.wasm`/沙箱 `.js` 永远走统一 runtime。
+    /// 没有这个显式登记时，旧外部执行体一律具名拒绝（不静默回落）。
+    #[arg(long = "trust-layer", value_name = "TOOL")]
+    trust_layer: Vec<String>,
 }
 
 #[tokio::main]
@@ -67,46 +77,72 @@ async fn main() {
         ToolRegistry::new()
     };
 
-    // 扫描插件
-    match registry.scan_plugins() {
-        Ok(report) => {
-            info!("插件扫描完成: 扫描 {} 个, 成功注册 {} 个, 跳过 {} 个",
-                report.scanned, report.registered, report.skipped.len());
-            if !report.skipped.is_empty() {
-                for entry in &report.skipped {
+    // 统一 runtime/loader：主二进制唯一受支持的插件加载与调度路径。
+    // 三种传输（stdio/http/grpc）都执行同一个 registry 里注册的 Tool trait 对象。
+    if let Some(ref dir) = args.plugins_dir {
+        let js_sandbox = Arc::new(JsSandbox::default());
+        let wasm_sandbox = match WasmSandbox::new() {
+            Ok(s) => Some(Arc::new(s)),
+            Err(e) => {
+                warn!("WASM 沙箱初始化失败: {}（wasm 工具将具名拒绝，不回落外部进程）", e);
+                None
+            }
+        };
+        let trusted_entries: Vec<TrustedProcessEntry> = args
+            .trust_layer
+            .iter()
+            .map(|name| TrustedProcessEntry {
+                tool: name.clone(),
+                reason: "operator --trust-layer opt-in（旧外部进程；无权限/沙箱强制，SD-03/SD-05 OPEN）".to_string(),
+            })
+            .collect();
+        let mut loader = RuntimeLoader::new(dir)
+            .with_js_sandbox(js_sandbox)
+            .with_trusted_process_tools(trusted_entries);
+        if let Some(sandbox) = wasm_sandbox {
+            loader = loader.with_wasm_sandbox(sandbox);
+        }
+        match loader.load_all(&mut registry) {
+            Ok(report) => {
+                info!(
+                    "插件扫描完成: 扫描 {} 个, 成功注册 {} 个, 跳过 {} 个",
+                    report.scan.scanned, report.scan.registered, report.scan.skipped.len()
+                );
+                for entry in &report.scan.skipped {
                     warn!("插件跳过 [{}]: {}", entry.manifest_path.display(), entry.reason);
                 }
+                for entry in &report.entries {
+                    info!(
+                        "runtime-loader tool={} route={} detail={}",
+                        entry.tool,
+                        entry.route.label(),
+                        entry.detail
+                    );
+                }
+                for request in &report.trusted_requests {
+                    if report.unused_trusted_requests.contains(&request.tool) {
+                        warn!(
+                            "trust-layer 请求未命中任何 legacy 工具 tool={} reason={}",
+                            request.tool, request.reason
+                        );
+                    } else {
+                        info!(
+                            "trust-layer 成员 tool={} reason={}",
+                            request.tool, request.reason
+                        );
+                    }
+                }
+                info!("已实例化工具数: {}", report.entries.len());
+            }
+            Err(e) => {
+                warn!("插件扫描失败: {}（继续以空注册表运行）", e);
             }
         }
-        Err(e) => {
-            warn!("插件扫描失败: {}（继续以空注册表运行）", e);
-        }
+    } else {
+        info!("未指定插件目录：以空注册表运行");
     }
 
     info!("已注册工具数: {}", registry.len());
-
-    // 为每个已注册的 Manifest 实例化 ProcessTool（执行外部命令/脚本）
-    // 这是懒加载的临时实现，生产环境应使用专门的 PluginLoader
-    if let Some(ref dir) = args.plugins_dir {
-        let manifests: Vec<tentacle_core::Manifest> = registry
-            .index()
-            .iter()
-            .filter_map(|idx| registry.get_manifest(&idx.name).cloned())
-            .collect();
-
-        for manifest in manifests {
-            let executable_path = std::path::Path::new(dir).join(&manifest.executable);
-            if executable_path.exists() {
-                let tool = ProcessTool::new(manifest, executable_path, std::path::PathBuf::from(dir));
-                if let Err(e) = registry.register_tool(std::sync::Arc::new(tool)) {
-                    warn!("工具注册失败: {}", e);
-                }
-            } else {
-                warn!("执行体不存在: {} (工具: {})", executable_path.display(), manifest.name);
-            }
-        }
-        info!("已实例化工具数: {}", registry.len());
-    }
 
     // 根据传输模式启动
     match args.transport.as_str() {
@@ -247,18 +283,9 @@ fn run_stdio(registry: ToolRegistry) {
 
 /// HTTP 模式：启动 axum RESTful 服务器
 async fn run_http(registry: ToolRegistry, port: u16) {
+    // 插件扫描与统一 runtime 加载已在 main 启动阶段完成；这里不再二次扫描，
+    // 三种传输共享同一个已加载的 ToolRegistry。
     let state = AppState::new(registry);
-
-    // 扫描插件（AppState 内部已封装）
-    match state.scan_plugins() {
-        Ok(report) => {
-            info!("插件扫描完成: 扫描 {} 个, 成功注册 {} 个", report.scanned, report.registered);
-        }
-        Err(e) => {
-            warn!("插件扫描失败: {}", e);
-        }
-    }
-
     let app = router(state);
     let addr = format!("0.0.0.0:{}", port);
     info!("HTTP 服务器监听: http://{}", addr);
@@ -279,79 +306,5 @@ async fn run_http(registry: ToolRegistry, port: u16) {
     if let Err(e) = axum::serve(listener, app).await {
         error!("HTTP 服务器错误: {}", e);
         std::process::exit(1);
-    }
-}
-
-/// ProcessTool — 通过外部进程执行工具（临时实现，用于联调验证）
-///
-/// 生产环境应使用专门的 PluginLoader（支持 WASM/JS 沙箱、资源限制等）。
-/// 这个实现直接通过 std::process::Command 执行 executable 脚本。
-struct ProcessTool {
-    manifest: tentacle_core::Manifest,
-    executable_path: std::path::PathBuf,
-    /// Directory holding the *.manifest.json sidecars (not necessarily where executable lives).
-    plugin_dir: std::path::PathBuf,
-}
-
-impl ProcessTool {
-    fn new(manifest: tentacle_core::Manifest, executable_path: std::path::PathBuf, plugin_dir: std::path::PathBuf) -> Self {
-        Self { manifest, executable_path, plugin_dir }
-    }
-}
-
-impl tentacle_core::Tool for ProcessTool {
-    fn name(&self) -> &str {
-        &self.manifest.name
-    }
-
-    fn manifest(&self) -> &tentacle_core::Manifest {
-        &self.manifest
-    }
-
-    fn execute(&self, req: tentacle_core::ExecutionRequest) -> Result<tentacle_core::ToolOutput, tentacle_core::ToolError> {
-        use std::process::Command;
-
-        // 根据 executable 扩展名选择执行方式
-        let output = if self.executable_path.extension().and_then(|e| e.to_str()) == Some("js") {
-            // JS 文件用 node 执行。MCP-Learner manifest 的 ci144 块含 mcp_server
-            // 配置；从同目录 <name>.manifest.json 读出来交给 proxy（不猜命令）。
-            let sidecar = Some(self.plugin_dir.join(format!("{}.manifest.json", self.manifest.name)));
-            let server_config = sidecar.and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|v| v.get("ci144").cloned()).unwrap_or_else(|| serde_json::json!({}));
-            Command::new("node")
-                .arg(&self.executable_path)
-                .arg(&req.tool)
-                .arg(serde_json::to_string(&req.params).unwrap_or_default())
-                .arg(serde_json::to_string(&server_config).unwrap_or_default())
-                .output()
-        } else {
-            // 其他文件直接执行
-            Command::new(&self.executable_path)
-                .arg(&req.tool)
-                .arg(serde_json::to_string(&req.params).unwrap_or_default())
-                .output()
-        };
-
-        match output {
-            Ok(output) => {
-                let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-                let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-
-                if output.status.success() {
-                    // 尝试解析 stdout 为 JSON
-                    let data = serde_json::from_str(&stdout).unwrap_or(serde_json::json!({ "raw_output": stdout }));
-                    Ok(tentacle_core::ToolOutput::success(data))
-                } else {
-                    Err(tentacle_core::ToolError::ExecutionFailed(format!(
-                        "执行失败 (exit code: {:?}): {}",
-                        output.status.code(),
-                        stderr
-                    )))
-                }
-            }
-            Err(e) => Err(tentacle_core::ToolError::ExecutionFailed(format!(
-                "无法启动进程: {}",
-                e
-            ))),
-        }
     }
 }
