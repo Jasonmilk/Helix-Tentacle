@@ -15,14 +15,14 @@ Tentacle is a "blade" — independent, composable, self-describing (Manifest). I
 - **Self-describing**: every tool carries a complete Manifest (declaration separated from executor, SHA-256 cryptographically bound)
 - **Identity flow**: credential label flow (`identity_label`); no plaintext credential stored
 - **Progressive foraging**: information-gain evaluator + seen-entropy bloom filter; stops at information saturation
-- **Sandbox security**: integrity verification / runtime isolation / automatic redaction / orphan-sandbox defense (manifest `permissions` declarations are not yet a mandatory security boundary — SD-03/SD-05 remain **OPEN**; see below)
+- **Sandbox security**: integrity verification / runtime isolation / automatic redaction / orphan-sandbox defense; a single default-deny permission gate now covers supported execution paths (Security-1), while `network` allowlists/resource quotas and Critical consensus/caller auth remain **OPEN** (SD-03 not fully closed / SD-05 OPEN; trust-layer is explicit opt-in and does **not** enforce `permissions`)
 - **Optional consensus**: dynamic consensus adaptation (Standalone terminal confirm / Helix CAP / MCP callback)
 
 ## Branches
 
 | Branch | Content | Status |
 |---|---|---|
-| **`rs`** (current) | Rust rebuild, governed by phyt-DNA methodology | **P6 ecosystem integration in progress (M1.5 grpc+fixture done; unified runtime loader 2026-12-30)** (164 tests passing) |
+| **`rs`** (current) | Rust rebuild, governed by phyt-DNA methodology | **P6 ecosystem integration in progress (M1.5 grpc+fixture done; unified runtime loader + Security-1 permission gate 2026-12-30)** (190 tests passing) |
 | **`main`** | early Python version | **kept as philosophical history reference** (history never deleted, loaded on demand) |
 
 ## Stage Overview
@@ -72,12 +72,14 @@ The main `tentacle` binary now wires in `tentacle-tools::RuntimeLoader` once at 
 | `.wasm` | Unified runtime: `WasmTool` + `WasmSandbox` (`route=unified-runtime runtime=wasm`) | Integrity checked before load; sandbox unavailable/load failure → named reject, never process fallback |
 | Sandbox-dialect `.js` | Unified runtime: `RuntimeJsTool` + `JsSandbox` (`route=unified-runtime runtime=js-sandbox`) | Params injected as `__tentacle_params__`; script returns JSON; works in-process, no Node |
 | Legacy Node/CommonJS `.js` or other external executable | **Named reject by default** (`runtime_rejected`, reason `legacy_node_script` / `unsupported_executable_extension`) | Manifest stays discoverable/indexed; never spawned |
-| Same legacy tool explicitly listed via `--trust-layer <TOOL>` (repeatable, default empty) | Explicit trust layer: `TrustedProcessTool` (`route=trust-layer`) | Startup logs members/reason (`trust-layer 成员 tool=... reason=...`), execution logs `[trust-layer] execute ...`; **not a sandbox** and does not enforce permissions |
+| Same legacy tool explicitly listed via `--trust-layer <TOOL>` (repeatable, default empty) | Explicit trust layer: `TrustedProcessTool` (`route=trust-layer`) | Startup logs members/reason (`trust-layer 成员 tool=... reason=...`), execution logs `[trust-layer] execute ... permission_enforced=false non_sandbox=true`; **not a sandbox** and does not enforce `permissions` |
 
+- **Single permission gate (Security-1, 2026-12-30)**: `tentacle_core::permission::PermissionGate` is the only permission decision point; stdio, HTTP (`/execute` + `/execute_stream`), gRPC (`ExecuteTool` + `ExecuteToolStream`), MCP `tools/call`, `RuntimeLoader`, `PluginLoader`, built-in tools and sandbox library entries all consult it. On supported `unified-runtime` paths, unforced declarations are denied by name and before side effects: `network` (allowlist belongs to Security-2), `execute:true`, `max_memory_mb`/`max_cpu_time_ms` (quota wiring belongs to Security-2), and `filesystem` outside WASM; WASM `filesystem` keeps its existing preopen enforcement; empty-permission pure computation stays allowed. Malformed permission entries and empty-name manifests are rejected at load/registration; `PermissionDenied` maps to HTTP 403 JSON `code=PERMISSION_DENIED`, gRPC `Code::PermissionDenied`, MCP JSON-RPC error `-32003` with `data.code=PERMISSION_DENIED`, and stdio `permission denied:`.
+- **Trust-layer boundary (unchanged by ADR-0002, restated in ADR-0003)**: trust-layer members are static operator opt-in; their manifest `permissions` are **not checked or enforced** (the gate receipt is explicitly `permissions_enforced=false`, and a member is not a sandbox). `targeted_scraper` (`NativeHttp`) is denied before any network access in Security-1 until the Security-2 allowlist lands.
 - **No silent fallback**: unified runtime unavailable / load failure / execution failure returns a named error (`runtime_unavailable`, `runtime_load_failed`, `runtime_js_sandbox`, …) and never retries through `ProcessTool`/Node. Trust-layer routing is decided statically before loading, not after a loader failure.
 - **Current fixture dispositions**: `calc`, `numbers`, `rate` are sandbox-JS plugins (`calc` is pure-JS arithmetic, no `python3`); `weather`, `web_search`, `fs-mcp.*` remain legacy Node scripts — discoverable/indexed, **named reject by default** (opt-in via `--trust-layer <name>` only).
-- **SD-03 / SD-05 remain OPEN**: this change does not implement permission-declaration enforcement (`network`/`filesystem`/`execute`/resource quotas as mandatory boundaries), default-deny permission policy, Critical consensus, or Tuck caller authentication. The trust layer ignores those declarations; `fs-mcp.*` still declares `execute:false`/read-only filesystem while its legacy Node bridge is not run unless explicitly trusted.
-- See `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md` and `docs/spec/safety.md`.
+- **SD-03 / SD-05 remain OPEN**: Security-1 (SD-03 option C Phase 1) only closes the single permission gate/default-deny/transport consistency slice; full `network` allowlists, resource-quota wiring and WASM filesystem path hardening (Security-2), controlled CLI (CLI-1, after Security-1 acceptance), Critical consensus and Tuck caller authentication (SD-05) are not implemented. The trust layer ignores `permissions`; `fs-mcp.*` still declares `execute:false`/read-only filesystem while its legacy Node bridge only runs when explicitly trusted.
+- See `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md`, `docs/decisions/ADR-0003-permission-gate-default-deny-and-trust-layer-boundary.md` and `docs/spec/safety.md`.
 
 ## Ecosystem Alignment Chain
 

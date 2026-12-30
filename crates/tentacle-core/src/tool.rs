@@ -4,6 +4,7 @@
 
 use crate::error::ToolError;
 use crate::manifest::Manifest;
+use crate::permission::{ExecutionSurface, UnifiedRuntimeKind};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -73,6 +74,11 @@ pub enum StopReason {
 pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     fn manifest(&self) -> &Manifest;
+    /// 该工具所在的安全层/能力面，用于 `tentacle_core::permission::PermissionGate`。
+    /// 默认按通用库工具处理（只允许无宿主能力的纯计算）；真实工具实现必须覆写。
+    fn execution_surface(&self) -> ExecutionSurface {
+        ExecutionSurface::UnifiedRuntime(UnifiedRuntimeKind::Library)
+    }
     fn execute(&self, req: ExecutionRequest) -> Result<ToolOutput, ToolError>;
     fn execute_stream(
         &self,

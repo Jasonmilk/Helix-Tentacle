@@ -19,8 +19,10 @@ use proto::*;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tentacle_core::manifest::{Manifest, ManifestIndex, SecurityLevel};
+use tentacle_core::permission::execute_authorized;
 use tentacle_core::registry::ToolRegistry;
 use tentacle_core::tool::{ExecutionRequest, StopReason, Tool, ToolOutput};
+use tentacle_core::ToolError;
 use tonic::{Request, Response, Status};
 
 /// gRPC 服务端状态
@@ -139,16 +141,19 @@ impl TentacleService for TentacleGrpcService {
             seen_entropy_bloom: if req.seen_entropy_bloom.is_empty() { None } else { Some(req.seen_entropy_bloom) },
         };
 
-        // 执行工具（同步阻塞，在 tokio 任务中执行）
+        // 执行工具（统一先过权限门；同步阻塞，在 tokio 任务中执行）
         let tool_clone = tool.clone();
         let result = tokio::task::spawn_blocking(move || {
-            tool_clone.execute(execution_req)
+            execute_authorized(tool_clone.as_ref(), execution_req)
         })
         .await
         .map_err(|e| Status::internal(format!("task join error: {}", e)))?;
 
         match result {
             Ok(output) => Ok(Response::new(tool_output_to_proto(output))),
+            Err(ToolError::PermissionDenied(detail)) => {
+                Err(Status::permission_denied(format!("permission denied: {}", detail)))
+            }
             Err(e) => Err(Status::internal(format!("execution failed: {}", e))),
         }
     }
@@ -188,12 +193,21 @@ impl TentacleService for TentacleGrpcService {
 
         let tool_clone = tool.clone();
         let result = tokio::task::spawn_blocking(move || {
-            tool_clone.execute(execution_req)
+            execute_authorized(tool_clone.as_ref(), execution_req)
         })
         .await
         .map_err(|e| Status::internal(format!("task join error: {}", e)))?;
 
-        let output = result.map_err(|e| Status::internal(format!("execution failed: {}", e)))?;
+        let output = match result {
+            Ok(output) => output,
+            Err(ToolError::PermissionDenied(detail)) => {
+                return Err(Status::permission_denied(format!(
+                    "permission denied: {}",
+                    detail
+                )));
+            }
+            Err(e) => return Err(Status::internal(format!("execution failed: {}", e))),
+        };
         let data = serde_json::to_string(&output).unwrap_or_default();
 
         // 简化：一次性输出，然后 done
@@ -448,5 +462,53 @@ mod tests {
         });
         let response = service.execute_tool(request).await.unwrap();
         assert!(response.into_inner().ok);
+    }
+
+    async fn permission_denied_state() -> GrpcState {
+        let state = GrpcState::new(ToolRegistry::new());
+        let m = Manifest {
+            name: "denied".into(),
+            version: "1.0".into(),
+            description: "permission denied tool".into(),
+            executable: "denied.js".into(),
+            integrity: Integrity::sha256("abc"),
+            security_level: SecurityLevel::Normal,
+            ..Default::default()
+        };
+        state
+            .register_tool(Arc::new(tentacle_core::permission::PermissionDeniedTool::new(
+                m,
+                "unsupported_permission[network]: allowlist not implemented",
+            )))
+            .await
+            .unwrap();
+        state
+    }
+
+    #[tokio::test]
+    async fn test_execute_tool_permission_denied_maps_to_status() {
+        let service = TentacleGrpcService::new(permission_denied_state().await);
+        let request = Request::new(ExecuteToolRequest {
+            tool: "denied".into(),
+            params: "{}".to_string(),
+            ..Default::default()
+        });
+        let err = service.execute_tool(request).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(err.message().contains("permission denied"), "{}", err.message());
+        assert!(err.message().contains("unsupported_permission[network]"), "{}", err.message());
+    }
+
+    #[tokio::test]
+    async fn test_execute_tool_stream_permission_denied_maps_to_status() {
+        let service = TentacleGrpcService::new(permission_denied_state().await);
+        let request = Request::new(ExecuteToolRequest {
+            tool: "denied".into(),
+            params: "{}".to_string(),
+            ..Default::default()
+        });
+        let err = service.execute_tool_stream(request).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(err.message().contains("permission denied"), "{}", err.message());
     }
 }

@@ -13,9 +13,11 @@ use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 use tentacle_core::{
     consensus::{ConsensusHook, NoopConsensus},
+    permission::execute_authorized,
     redact::Redactor,
     registry::ToolRegistry,
     tool::{ExecutionRequest, ToolOutput},
+    ToolError,
 };
 use tentacle_js::JsSandbox;
 use tentacle_tools::{RuntimeLoader, TrustedProcessEntry};
@@ -259,14 +261,19 @@ fn run_stdio(registry: ToolRegistry) {
             }
         }
 
-        // 执行工具
-        match tool.execute(req) {
+        // 执行工具（统一先过权限门）
+        match execute_authorized(tool.as_ref(), req) {
             Ok(mut output) => {
                 // 脱敏输出（默认开启不可绕过）
                 if let Some(ref mut data) = output.data {
                     redactor.redact(data);
                 }
                 writeln!(stdout, "{}", serde_json::to_string(&output).unwrap()).ok();
+            }
+            Err(ToolError::PermissionDenied(detail)) => {
+                // 权限拒绝：保留可识别的 permission denied 前缀，不压成普通执行失败。
+                let err_output = ToolOutput::failure(format!("permission denied: {}", detail));
+                writeln!(stdout, "{}", serde_json::to_string(&err_output).unwrap()).ok();
             }
             Err(e) => {
                 let err_output = ToolOutput::failure(format!("执行失败: {}", e));

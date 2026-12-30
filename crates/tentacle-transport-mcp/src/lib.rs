@@ -23,8 +23,10 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tentacle_core::manifest::{Manifest, ManifestIndex, SecurityLevel};
+use tentacle_core::permission::execute_authorized;
 use tentacle_core::registry::ToolRegistry;
 use tentacle_core::tool::{ExecutionRequest, Tool, ToolOutput};
+use tentacle_core::ToolError;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 /// MCP 服务器状态
@@ -106,10 +108,10 @@ impl McpServer {
                 let result = self.handle_tools_list();
                 Ok(Some(JsonRpcResponse::result(request.id, result)))
             }
-            "tools/call" => {
-                let result = self.handle_tools_call(&request.params).await;
-                Ok(Some(JsonRpcResponse::result(request.id, result)))
-            }
+            "tools/call" => match self.handle_tools_call(&request.params).await {
+                Ok(result) => Ok(Some(JsonRpcResponse::result(request.id, result))),
+                Err(error) => Ok(Some(JsonRpcResponse::error(request.id, error))),
+            },
             _ => {
                 let error = JsonRpcError {
                     code: -32601,
@@ -153,11 +155,11 @@ impl McpServer {
     }
 
     /// 处理 tools/call 请求
-    async fn handle_tools_call(&self, params: &Option<Value>) -> Value {
+    async fn handle_tools_call(&self, params: &Option<Value>) -> Result<Value, JsonRpcError> {
         let params = match params {
             Some(p) => p,
             None => {
-                return tool_error("Missing params");
+                return Ok(tool_error("Missing params"));
             }
         };
 
@@ -165,7 +167,7 @@ impl McpServer {
         let mut arguments = params["arguments"].as_object().cloned().unwrap_or_default();
 
         if tool_name.is_empty() {
-            return tool_error("Missing tool name");
+            return Ok(tool_error("Missing tool name"));
         }
 
         // 从 _meta 中提取 identity_labels（MCP 扩展字段，四修正1）
@@ -183,7 +185,7 @@ impl McpServer {
         let tool = match registry.get_tool(tool_name) {
             Some(t) => t.clone(),
             None => {
-                return tool_error(&format!("Tool not found: {}", tool_name));
+                return Ok(tool_error(&format!("Tool not found: {}", tool_name)));
             }
         };
 
@@ -191,7 +193,7 @@ impl McpServer {
         let manifest = tool.manifest();
         if let Err(e) = validate_arguments(&arguments, &manifest.parameters_schema) {
             drop(registry);
-            return tool_error(&format!("Parameter validation failed: {}", e));
+            return Ok(tool_error(&format!("Parameter validation failed: {}", e)));
         }
 
         // 移除 _identity_labels 等内部字段，不传递给工具
@@ -209,17 +211,22 @@ impl McpServer {
             seen_entropy_bloom,
         };
 
-        // 执行工具（同步阻塞，在 tokio 任务中执行）
+        // 执行工具（统一先过权限门；同步阻塞，在 tokio 任务中执行）
         let tool_clone = tool.clone();
         let result = tokio::task::spawn_blocking(move || {
-            tool_clone.execute(execution_req)
+            execute_authorized(tool_clone.as_ref(), execution_req)
         })
         .await;
 
         match result {
-            Ok(Ok(output)) => tool_success(output),
-            Ok(Err(e)) => tool_error(&format!("Execution failed: {}", e)),
-            Err(e) => tool_error(&format!("Task join error: {}", e)),
+            Ok(Ok(output)) => Ok(tool_success(output)),
+            Ok(Err(ToolError::PermissionDenied(detail))) => Err(JsonRpcError {
+                code: -32003,
+                message: format!("permission denied: {}", detail),
+                data: Some(json!({ "code": "PERMISSION_DENIED" })),
+            }),
+            Ok(Err(e)) => Ok(tool_error(&format!("Execution failed: {}", e))),
+            Err(e) => Ok(tool_error(&format!("Task join error: {}", e))),
         }
     }
 }
@@ -773,5 +780,39 @@ mod tests {
         assert_eq!(tool["name"], "test");
         assert_eq!(tool["description"], "test tool");
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    }
+
+    #[tokio::test]
+    async fn test_tools_call_permission_denied_returns_jsonrpc_error_with_code() {
+        let server = McpServer::new(ToolRegistry::new());
+        let m = Manifest {
+            name: "denied".into(),
+            version: "1.0".into(),
+            description: "permission denied tool".into(),
+            executable: "denied.js".into(),
+            integrity: Integrity::sha256("abc"),
+            security_level: SecurityLevel::Normal,
+            ..Default::default()
+        };
+        server
+            .register_tool(Arc::new(tentacle_core::permission::PermissionDeniedTool::new(
+                m,
+                "unsupported_permission[network]: allowlist not implemented",
+            )))
+            .unwrap();
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {"name": "denied", "arguments": {}}
+        });
+        let response = server.handle_message(&request.to_string()).await.unwrap().unwrap();
+        assert_eq!(response.id, json!(99));
+        assert!(response.result.is_none());
+        let err = response.error.expect("permission denied must be JSON-RPC error");
+        assert_eq!(err.code, -32003);
+        assert!(err.message.contains("permission denied"), "{}", err.message);
+        assert!(err.message.contains("unsupported_permission[network]"), "{}", err.message);
+        assert_eq!(err.data.unwrap()["code"], "PERMISSION_DENIED");
     }
 }

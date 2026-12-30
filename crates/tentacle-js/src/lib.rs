@@ -61,6 +61,8 @@ pub enum JsError {
     WorkerStopped,
     #[error("资源限制触发: {0}")]
     ResourceLimit(String),
+    #[error("权限拒绝: {0}")]
+    PermissionDenied(String),
 }
 
 /// 发送给 worker 的任务
@@ -352,10 +354,17 @@ impl JsSandbox {
     fn execute_with_quota_params(
         &self,
         js_code: &str,
-        _manifest: &Manifest,
+        manifest: &Manifest,
         quota: &tentacle_core::ResourceQuota,
         params_json: &str,
     ) -> Result<JsOutput, JsError> {
+        if let Err(e) = tentacle_core::permission::PermissionGate::authorize_runtime_capabilities(
+            manifest,
+            tentacle_core::permission::UnifiedRuntimeKind::JsSandbox,
+        ) {
+            return Err(JsError::PermissionDenied(e.to_string()));
+        }
+
         #[cfg(feature = "runtime")]
         {
             use tentacle_core::{AtomicResourceLimiter, ResourceLimiter};

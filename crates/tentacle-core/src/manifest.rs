@@ -88,7 +88,16 @@ impl Integrity {
     }
 }
 
-/// 权限声明
+/// Permissions declared by a tool manifest.
+///
+/// Declarations are **not** grants by themselves. Since Security-1 (2026-12-30)
+/// `tentacle-core::permission::PermissionGate` is the single decision point:
+/// supported paths default-deny declared capabilities that cannot be enforced
+/// (`network`, `execute: true`, resource limits, non-WASM `filesystem`) with a
+/// named `PermissionDenied`; WASM `filesystem` keeps its preopen enforcement.
+/// Trust-layer members (`--trust-layer`) are explicit operator opt-in and do
+/// **not** enforce these declarations (not a sandbox). Full network allowlists
+/// and quota wiring belong to Security-2; SD-03 is not fully closed.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Permission {
     #[serde(default)]

@@ -19,9 +19,11 @@ use std::sync::{Arc, Mutex};
 use tentacle_core::{
     consensus::{ConsensusHook, NoopConsensus},
     metrics::{InMemoryMetrics, MetricsCollector},
+    permission::execute_authorized,
     redact::Redactor,
     registry::{ScanReport, ToolRegistry},
     tool::{ExecutionRequest, Tool},
+    ToolError,
 };
 use tower_http::cors::CorsLayer;
 
@@ -104,6 +106,19 @@ async fn get_manifest(
     }
 }
 
+/// 权限拒绝的统一 HTTP 响应（403 + 可识别 code，拒绝先于任何副作用）。
+fn permission_denied_response(detail: &str) -> axum::response::Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "error": "permission denied",
+            "code": "PERMISSION_DENIED",
+            "detail": detail
+        })),
+    )
+        .into_response()
+}
+
 /// POST /v1/tools/{name}/execute — 执行工具
 async fn execute_tool(
     State(state): State<AppState>,
@@ -155,8 +170,8 @@ async fn execute_tool(
     let exec_metrics = tentacle_core::metrics::ToolExecutionMetrics::new(state.metrics.as_ref(), &name)
         .with_label("transport", "http");
 
-    // 执行工具
-    match tool.execute(req) {
+    // 执行工具（统一先过权限门）
+    match execute_authorized(tool.as_ref(), req) {
         Ok(mut output) => {
             // 脱敏输出（默认开启不可绕过）
             if let Some(ref mut data) = output.data {
@@ -164,6 +179,10 @@ async fn execute_tool(
             }
             exec_metrics.record_success();
             Json(output).into_response()
+        }
+        Err(ToolError::PermissionDenied(detail)) => {
+            exec_metrics.record_failure(&detail);
+            permission_denied_response(&detail)
         }
         Err(e) => {
             exec_metrics.record_failure(&e.to_string());
@@ -200,8 +219,9 @@ async fn execute_stream(
     };
     drop(registry);
 
-    // T4：流式执行简化为一次性输出（完整流式在 P2 工具实现后完善）
-    match tool.execute(req) {
+    // T4：流式执行简化为一次性输出（完整流式在 P2 工具实现后完善）；
+    // 与普通执行共用同一个权限门，拒绝在建立流/产生副作用之前返回 403。
+    match execute_authorized(tool.as_ref(), req) {
         Ok(output) => {
             let json = serde_json::to_string(&output).unwrap_or_default();
             let sse_stream = stream::once(async move {
@@ -209,6 +229,7 @@ async fn execute_stream(
             });
             Sse::new(sse_stream).into_response()
         }
+        Err(ToolError::PermissionDenied(detail)) => permission_denied_response(&detail),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Sse::new(stream::empty::<Result<Event, Infallible>>()).into_response(),
@@ -367,5 +388,100 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    fn permission_denied_state() -> AppState {
+        let state = AppState::new(ToolRegistry::new());
+        let m = Manifest {
+            name: "denied".into(),
+            version: "1.0".into(),
+            description: "permission denied tool".into(),
+            executable: "denied.js".into(),
+            integrity: Integrity::sha256("abc"),
+            security_level: SecurityLevel::Normal,
+            ..Default::default()
+        };
+        state
+            .register_tool(Arc::new(tentacle_core::permission::PermissionDeniedTool::new(
+                m,
+                "unsupported_permission[network]: allowlist not implemented",
+            )))
+            .unwrap();
+        state
+    }
+
+    fn execute_request(name: &str) -> String {
+        serde_json::to_string(&ExecutionRequest {
+            tool: name.into(),
+            params: json!({}),
+            identity_labels: Default::default(),
+            trace_id: None,
+            seen_entropy_bloom: None,
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_execute_tool_permission_denied_is_403_with_code() {
+        let app = router(permission_denied_state());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/tools/denied/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(execute_request("denied")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["code"], "PERMISSION_DENIED", "{v}");
+        assert_eq!(v["error"], "permission denied", "{v}");
+        assert!(v["detail"].as_str().unwrap_or("").contains("unsupported_permission[network]"));
+    }
+
+    #[tokio::test]
+    async fn test_execute_stream_permission_denied_is_403_with_code() {
+        let app = router(permission_denied_state());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/tools/denied/execute_stream")
+                    .header("content-type", "application/json")
+                    .body(Body::from(execute_request("denied")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["code"], "PERMISSION_DENIED", "{v}");
+        assert_eq!(v["error"], "permission denied", "{v}");
+    }
+
+    #[tokio::test]
+    async fn test_execute_stream_allows_permitted_tool() {
+        let app = router(test_state());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/tools/mock/execute_stream")
+                    .header("content-type", "application/json")
+                    .body(Body::from(execute_request("mock")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("result"), "{text}");
+        assert!(text.contains("\"ok\":true"), "{text}");
     }
 }

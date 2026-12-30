@@ -16,6 +16,7 @@
 use crate::forager::{ForageDecision, ForagingEvaluator, ForageStopReason};
 use tentacle_core::error::ToolError;
 use tentacle_core::manifest::Manifest;
+use tentacle_core::permission::{ExecutionSurface, PermissionGate};
 use tentacle_core::tool::{ExecutionRequest, StopReason, Tool, ToolOutput};
 use tentacle_http::IdentityHttpClient;
 
@@ -185,7 +186,13 @@ impl Tool for TargetedScraper {
         &self.manifest
     }
 
+    fn execution_surface(&self) -> ExecutionSurface {
+        ExecutionSurface::NativeHttp
+    }
+
     fn execute(&self, req: ExecutionRequest) -> Result<ToolOutput, ToolError> {
+        // Security-1：network allowlist 强制尚未实现（Security-2）；在参数解析与出网前拒绝。
+        PermissionGate::authorize(&self.manifest, self.execution_surface())?;
         self.scrape(&req)
     }
 }
@@ -291,5 +298,32 @@ mod tests {
         labels.insert("weibo".to_string(), "weibo_session_1".to_string());
         let scraper = TargetedScraper::with_identity_labels(test_manifest(), labels);
         assert_eq!(scraper.http_client.identity_labels().get("weibo"), Some(&"weibo_session_1".to_string()));
+    }
+
+    #[test]
+    fn test_scraper_permission_denied_before_network_side_effect() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let scraper = TargetedScraper::new(test_manifest());
+        let req = ExecutionRequest {
+            tool: "targeted_scraper".into(),
+            params: serde_json::json!({
+                "urls": [format!("http://{}/canary", addr)],
+                "query": "canary"
+            }),
+            identity_labels: HashMap::new(),
+            trace_id: None,
+            seen_entropy_bloom: None,
+        };
+        let err = scraper.execute(req).unwrap_err();
+        assert!(matches!(err, ToolError::PermissionDenied(_)), "{err}");
+        assert!(err.to_string().contains("network_enforcement_unavailable"), "{err}");
+        // Security-1：network allowlist 未实现；拒绝必须发生在任何连接/网络副作用之前。
+        match listener.accept() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("targeted_scraper 不得在权限拒绝前触网: {other:?}"),
+        }
     }
 }

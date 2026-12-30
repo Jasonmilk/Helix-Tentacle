@@ -5,8 +5,9 @@
 
 use tentacle_core::error::ToolError;
 use tentacle_core::manifest::Manifest;
+use tentacle_core::permission::{ExecutionSurface, PermissionGate, UnifiedRuntimeKind};
 use tentacle_core::tool::{ExecutionRequest, Tool, ToolOutput};
-use tentacle_js::{JsSandbox, JsOutput};
+use tentacle_js::{JsError, JsSandbox, JsOutput};
 
 /// JS 工具执行器
 ///
@@ -60,12 +61,20 @@ impl Tool for JsTool {
         &self.manifest
     }
 
+    fn execution_surface(&self) -> ExecutionSurface {
+        ExecutionSurface::UnifiedRuntime(UnifiedRuntimeKind::JsSandbox)
+    }
+
     fn execute(&self, _req: ExecutionRequest) -> Result<ToolOutput, ToolError> {
+        PermissionGate::authorize(&self.manifest, self.execution_surface())?;
         let timeout_ms = self.manifest.timeout_ms as u64;
         let output = self
             .sandbox
             .execute(&self.js_code, &self.manifest, timeout_ms)
-            .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+            .map_err(|e| match e {
+                JsError::PermissionDenied(msg) => ToolError::PermissionDenied(msg),
+                other => ToolError::ExecutionFailed(other.to_string()),
+            })?;
         Ok(self.convert_output(output))
     }
 }

@@ -50,7 +50,9 @@ plugins/
 - `crates/tentacle/src/main.rs` 启动时调用 `tentacle_tools::RuntimeLoader`，一次扫描/校验/注册；stdio、HTTP、gRPC 共享同一个 `ToolRegistry` 与 `Tool` trait 执行路径。
 - 路由：`.wasm` → `WasmTool`/`WasmSandbox`（`route=unified-runtime runtime=wasm`）；沙箱方言 `.js` → `RuntimeJsTool`/`JsSandbox`（`route=unified-runtime runtime=js-sandbox`，参数注入 `__tentacle_params__`）；legacy Node/外部执行体默认注册 `RejectedTool`（`route=named-reject`，错误 `runtime_rejected`），仅显式 `--trust-layer <TOOL>` 才注册 `TrustedProcessTool`（`route=trust-layer`，审计日志可查）。信任层不是 loader 失败后的 fallback。
 - 统一 runtime 不可用/加载失败/执行失败返回具名错误，不回落 ProcessTool/外部进程。
-- 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md`；SD-03/SD-05 仍 OPEN，权限声明强制/默认拒绝策略/Critical 共识/调用方认证不在本次范围。
+- **Security-1 单一权限门（2026-12-30）**：`tentacle_core::permission::PermissionGate` 是唯一权限决策点；加载期（`RuntimeLoader`/`PluginLoader`）与执行前（stdio、HTTP `/execute` 与 `/execute_stream`、gRPC `ExecuteTool` 与 `ExecuteToolStream`、MCP `tools/call`、内置工具及 WASM/JS 沙箱库入口）统一先过门。受支持 `unified-runtime` 路径对无强制点的非空能力声明（`network`、`execute:true`、资源上限、非 WASM `filesystem`）与非法/空名 manifest 具名 `PermissionDenied`/跳过；WASM `filesystem` 保留既有 preopen 强制；空权限纯计算允许；`NativeHttp` 在 Security-2 前一律拒绝。拒绝的工具以 `PermissionDeniedTool` 保留索引但不可执行，无副作用。传输层统一映射：HTTP 403（含流式）、gRPC `PermissionDenied`（含流式）、MCP `-32003`、stdio `permission denied:`。
+- **trust-layer 边界**：显式 `--trust-layer` 成员不检查/不强制 `permissions`（回执 `permissions_enforced=false`，日志含 `non_sandbox=true`），不是沙箱也不是 fallback；`.wasm`/沙箱 JS 即便列名也不切层。
+- 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md` 与 `docs/decisions/ADR-0003-permission-gate-default-deny-and-trust-layer-boundary.md`；SD-03 未全部关闭（Security-2 的 network allowlist/配额/路径硬化未做），SD-05（Critical 共识/调用方认证）仍 OPEN。
 
 ### 3.3 渐进式觅食评估器（T07）
 ```rust
@@ -80,6 +82,7 @@ pub struct ForagingEvaluator {
   - 未声明的目录无法访问，越权即拒绝；预打开不存在的目录返回 PreopenDir 错误
   - epoch 递增线程（10ms/次）+ `set_epoch_deadline` → 超时强制终止
   - `WasmSandbox` 可复用：一个实例执行多个模块，独立 Store 内存隔离
+  - **权限边界（Security-1）**：执行前经 `PermissionGate` 能力裁定；空权限纯计算与 `filesystem` preopen 允许（保留 WASI 强制），`network`/`execute:true`/`max_memory_mb`/`max_cpu_time_ms` 声明与非法条目具名拒绝，不假装强制未接线配额。
 - JS：QuickJS 沙箱（**P3-T2 worker 池已实现**，rquickjs + 固定 worker 池 + 可复用 Runtime/Context + 协变中断）
   - 固定 worker 池：默认大小 = 物理核数（available_parallelism），可配置（with_workers）
   - 可复用 Runtime/Context：每个 worker 线程持有 1 个 Runtime + 1 个 Context，不每次创建
@@ -87,6 +90,7 @@ pub struct ForagingEvaluator {
   - 协变中断：每个任务独立 AtomicBool 取消信号，任务开始时更新中断处理器
   - 内存限制：set_memory_limit（默认 50MB）
   - 危险 API 移除：rquickjs 默认无 require/import/文件/网络
+  - **权限边界（Security-1）**：执行前经 `PermissionGate` 能力裁定；仅允许空权限纯计算，任何 `network`/`filesystem`/`execute:true`/资源上限声明或非法条目录名拒绝（当前 JS 沙箱无对应强制点，不静默放行）
   - 超时优化：分段 sleep（10ms）+ done 标志，任务完成后定时器线程快速退出（不阻塞 worker）
   - 兜底超时：recv_timeout(timeout_ms + 1s)，防止 worker 卡死
 
@@ -98,7 +102,8 @@ pub struct ForagingEvaluator {
 | WASM/JS 沙箱未初始化或加载失败 | 该工具注册为 `RejectedTool` 具名拒绝（`runtime_unavailable`/`runtime_load_failed`），不回落外部进程 |
 | 旧 Node/外部执行体未列入 `--trust-layer` | `runtime_rejected` 具名拒绝，manifest 仍可发现/索引 |
 | 传输层端口冲突 | 仅该传输层不可用 |
-| 权限声明/默认策略（设计目标） | **SD-03 OPEN：尚未强制实现**，不得视作已生效安全边界 |
+| 权限声明/非法/空名 manifest（Security-1 已接入） | 受支持路径具名 `PermissionDenied`/扫描跳过，拒绝先于副作用；HTTP 403（含流式）/gRPC PermissionDenied（含流式）/MCP -32003/stdio `permission denied:`；trust-layer 显式 opt-in 例外：不强制 `permissions`、非沙箱 |
+| 权限声明（未覆盖部分：network allowlist/配额/WASM 路径硬化） | **SD-03 未全部关闭（Security-2 待做）**；`targeted_scraper` 在 Security-2 前一律拒绝 |
 | Critical 共识 / 调用方认证（设计目标） | **SD-05 OPEN：尚未完成** |
 | Manifest 校验失败 | 拒绝该工具，不影响已注册 |
 

@@ -2,13 +2,14 @@
 > **来源**：Tentacle 工程白皮书 v3.4 第六部分提炼
 > **性质**：Tentacle 的安全设计——内建、可配置、对所有传输层生效
 
-> **当前实现状态（2026-12-30 · Foundation 第 3 单）**
+> **当前实现状态（2026-12-30 · Security-1 权限门 / SD-03 选项 C Phase 1）**
 >
 > - 主二进制已统一走 `tentacle-tools::RuntimeLoader`：`.wasm` → `WasmTool` + `WasmSandbox`；沙箱方言 `.js` → `RuntimeJsTool` + `JsSandbox`（参数 `__tentacle_params__`，返回 JSON）；stdio/http/grpc 共用同一 registry。
-> - 旧 Node/CommonJS 或外部可执行体：默认注册 `RejectedTool`，执行返回具名 `runtime_rejected` 错误（仍保留 manifest 发现/索引）；只有操作者显式 `--trust-layer <TOOL>` 登记才注册 `TrustedProcessTool`（启动/执行日志含 `route=trust-layer` / `[trust-layer]`，理由为 operator opt-in）。信任层不是 loader 失败后的 fallback，也不是沙箱。
-> - 统一 runtime 不可用/加载失败/执行失败一律具名失败结束，**不会**回落到 ProcessTool/外部进程。
-> - **SD-03 / SD-05 仍未关闭**：下文“权限声明/安全策略引擎/动态共识”等属于设计目标，不等于当前已强制实现。Manifest `permissions`（network/filesystem/execute/资源限制）尚未成为强制安全边界，默认拒绝权限策略、Critical 共识、Tuck 调用方认证均未完成；`fs-mcp.*` 声明的 `execute:false`/只读文件系统目前不被该路径强制。
-> - 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md`。
+> - 旧 Node/CommonJS 或外部可执行体：默认注册 `RejectedTool`，执行返回具名 `runtime_rejected` 错误（仍保留 manifest 发现/索引）；只有操作者显式 `--trust-layer <TOOL>` 登记才注册 `TrustedProcessTool`（启动/执行日志含 `route=trust-layer` / `[trust-layer]`、`permission_enforced=false`、`non_sandbox=true`；理由为 operator opt-in）。信任层不是 loader 失败后的 fallback，也不是沙箱，且**不检查/不强制 `permissions`**。
+> - **单一权限门（Security-1）**：`tentacle-core::permission::PermissionGate` 是唯一权限语义实现；stdio、HTTP（`/execute` + `/execute_stream`）、gRPC（`ExecuteTool` + `ExecuteToolStream`）、MCP `tools/call`、`RuntimeLoader`、`PluginLoader`、内置工具与 WASM/JS 沙箱库入口均在副作用前调用。受支持 `unified-runtime` 路径上：WASM 允许空权限纯计算与 `filesystem` preopen（保留既有 WASI 强制），拒绝 `network`/`execute:true`/资源上限；JS 沙箱与 Library 仅允许空权限纯计算，任何 `network`/`filesystem`/`execute:true`/资源上限声明均具名 `PermissionDenied`；`NativeHttp`（`targeted_scraper`）在 Security-2 实现 network allowlist 前一律于出网前拒绝；空名/空 executable/非法权限声明拒绝。`PermissionDenied` 经传输层映射为可识别错误：HTTP 403 `code=PERMISSION_DENIED`（含流式）、gRPC `Code::PermissionDenied`（含流式）、MCP JSON-RPC `-32003`（`data.code=PERMISSION_DENIED`）、stdio `permission denied:`。
+> - 统一 runtime 不可用/加载失败/执行失败/权限拒绝一律具名失败结束，**不会**回落到 ProcessTool/外部进程；权限拒绝的 sandbox/JS 以 `PermissionDeniedTool` 保留索引但不可执行。
+> - **SD-03 / SD-05 仍未关闭**：Security-1 只完成“单一权限门/默认拒绝/传输一致性/trust-layer 边界”这一阶段；完整 `network` allowlist、资源配额硬接线与 WASM 文件系统路径硬化（Security-2）、受控 CLI（CLI-1，须先验收 Security-1）、Critical 共识、Tuck 调用方认证（SD-05）均未完成。下文“安全策略引擎/宿主代签/动态共识”等仍属设计目标；`fs-mcp.*` 声明的 `execute:false`/只读文件系统在信任层不被强制。
+> - 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md` 与 `docs/decisions/ADR-0003-permission-gate-default-deny-and-trust-layer-boundary.md`。
 
 ## 一、安全层总览
 
@@ -17,20 +18,20 @@
 | 层 | 机制 | 强度 |
 |---|---|---|
 | 完整性校验 | Manifest SHA-256 ↔ 执行体哈希 | 声明与执行密码学绑定 |
-| 权限声明 | Manifest `permissions` 越权拒绝 | 工具级 |
+| 权限声明 | Manifest `permissions` + 单一权限门默认拒绝（Security-1：受支持路径强制/具名拒绝；完整 network allowlist/配额属 Security-2） | 工具级 |
 | 运行时沙箱 | WASM（wasmtime）/ JS（QuickJS 协程）/ 命令（受限） | 隔离级 |
 | 宿主代签 | `requires_external_signer` 验证链 | 高敏操作 |
 | 审计脱敏 | Schema 感知脱敏管道，默认开启不可绕过 | 日志级 |
 | 孤儿沙箱防御 | Stream Drop → 强制终止 | 流式级 |
-| 安全策略引擎 | 全局策略（默认 deny_all） | 策略级 |
-| 动态共识 | Standalone/Helix/MCP 三模式 | Critical 级 |
+| 安全策略引擎 | 全局策略（设计目标；当前未实现，等价于按工具声明 + 权限门默认拒绝） | 策略级 |
+| 动态共识 | Standalone/Helix/MCP 三模式（设计目标；实际传输的 Critical 强制仍缺，SD-05 OPEN） | Critical 级 |
 
 ## 二、关键安全机制
 
 ### 2.1 完整性校验
 注册工具时计算实际执行体 SHA-256，与 Manifest `integrity.hash` 比对。不一致 → 拒绝注册 + 告警。
 
-### 2.2 权限声明（设计目标；SD-03 仍 OPEN，尚未强制）
+### 2.2 权限声明（Security-1 已接入单一门；SD-03 未全部关闭）
 ```json
 {
   "permissions": {
@@ -42,6 +43,12 @@
   }
 }
 ```
+当前强制口径（`tentacle-core::permission::PermissionGate`，唯一决策点）：
+- **默认拒绝**：未声明/空权限只允许纯计算；声明了权限但没有实际强制点的路径返回具名 `PermissionDenied`，不静默放行、不降级为 advisory。
+- **WASM 统一 runtime**：`filesystem` 走既有 WASI preopen 强制（校验条目语法）；`network`、`execute:true`、`max_memory_mb`/`max_cpu_time_ms: Some` 均拒绝。**JS 沙箱 / Library**：只允许空权限纯计算；上述任意声明均拒绝。`NativeHttp`（`targeted_scraper`）：Security-2 前一律拒绝。非法条目（空 network、空/未知 filesystem 条目等）与空名 manifest 拒绝。
+- **trust-layer 例外（显式边界，不是强制）**：操作者 `--trust-layer` 登记的旧执行体不做声明检查/强制，回执固定 `permissions_enforced=false` 并标注非沙箱；`fs-mcp.*` 的 `execute:false`/只读文件系统声明在该层不生效。
+- **错误具名**：HTTP 403 JSON `code=PERMISSION_DENIED`、gRPC `Code::PermissionDenied`、MCP JSON-RPC `-32003` `data.code=PERMISSION_DENIED`、stdio `permission denied:`；拒绝发生在工具执行/参数解析/出网之前。
+- 仍属后续单：`network` allowlist（Security-2）、资源配额硬接线与 WASM paths 硬化（Security-2）、全局策略引擎、调用方认证（SD-05）。
 
 ### 2.3 协程沙箱（四修正 3；主二进制统一 runtime 走 WASM/JS 沙箱，旧外部执行体默认具名拒绝或显式信任层）
 - **JS**：固定 worker 池（绑定物理核）+ QuickJS 多 context 协程调度；`set_interrupt_handler` + `AtomicBool` + `CancellationToken` → 协程级协作终止；`JS_SetMemoryLimit` 限内存；移除 require/import 和文件/网络 API。**不在端侧开 OS 线程**
@@ -58,7 +65,7 @@
 ### 2.6 孤儿沙箱防御
 客户端断开 → `SandboxStream::drop()` → `CancellationToken.cancel()` + `AtomicBool` 翻转 → 沙箱强制终止（协程/epoch/SIGKILL）→ 审计。
 
-### 2.7 动态共识适配（四修正 4）
+### 2.7 动态共识适配（四修正 4；设计目标，SD-05 仍 OPEN）
 ```rust
 pub enum ConsensusMode {
     Standalone,   // CLI → 终端物理确认
@@ -71,8 +78,10 @@ pub enum ConsensusMode {
 - MCP：MCP sampling/自定义工具回调
 - 共识不可达：Helix 模式拒绝 Critical（503）；**Standalone 永不 503**
 - **职责边界**：与 Anaphase HITL（编排层执行闸）不重叠——HITL 管编排层，共识钩子管工具层 Critical
+- **当前缺口**：stdio/HTTP/gRPC/MCP 实际执行路径尚未统一强制 Critical 共识（既有测试仅覆盖适配器模块），不把“存在适配器”当成已强制；本单不改。
 
-### 2.8 安全策略引擎
+### 2.8 安全策略引擎（设计目标，当前未实现）
+> 下列 TOML 是目标配置形态；当前没有全局策略引擎、`allowed_network_domains` 或 `allow_file_write` 的执行点。当前实际边界是 Security-1 单一权限门（见 2.2）与 trust-layer 显式 opt-in。
 ```toml
 [security]
 default_policy = "deny_all"

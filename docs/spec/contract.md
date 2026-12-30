@@ -107,7 +107,7 @@ Tentacle 的 gRPC 传输层语义与 CI-144（生态血液语言）对齐：
 | CI-144 层 | Tentacle 对应 | 说明 |
 |---|---|---|
 | **INTENT-7**（意图语义） | `ExecuteToolRequest.tool` + `params` | 工具名即意图动词，params 即意图参数 |
-| **CAPABILITY-13**（能力认证） | Manifest `security_level` + `permissions` | 工具能力声明，Anaphase 据此决定是否需要 HITL |
+| **CAPABILITY-13**（能力认证） | Manifest `security_level` + `permissions` | 工具能力声明，Anaphase 据此决定是否需要 HITL；Security-1（2026-12-30）起 Tentacle 在受支持执行路径按声明过单一权限门（无强制点的非空声明具名拒绝；trust-layer 成员不强制 `permissions`，SD-03 未全部关闭） |
 | **BIND-19**（传输绑定） | gRPC 二进制帧（生产环境）/ JSON（调试） | 双模通信，二进制极致节能，JSON 白盒可观测 |
 | **INTENT-7-SECURE**（安全层） | `identity_labels` + Tuck 物理注入 | 凭证标签流转，明文凭证永不进入 Tentacle 内存 |
 
@@ -137,11 +137,19 @@ Tentacle 的 gRPC 传输层语义与 CI-144（生态血液语言）对齐：
 |---|---|
 | `503 Consensus Unavailable` | 外部共识不可达（仅 Helix 模式拒绝 Critical） |
 | `403 Identity Required` | 需要身份凭证但未提供标签 |
-| `403 Permission Denied` | 越权被沙箱拦截 |
+| `403 Permission Denied` | 越权/未声明或被拒能力（`ToolError::PermissionDenied`）；映射见下；trust-layer 显式 opt-in 成员不强制 `permissions` |
 | `403 Integrity Mismatch` | Manifest 哈希不匹配 |
 | `408 Execution Timeout` | 工具超时被强制终止 |
 | `429 Rate Limited` | 调用超限流 |
 | `400 Invalid Manifest` | Manifest 格式错误 |
+
+> **PermissionDenied 的传输映射（Security-1，实际行为）**：
+> - stdio：`{"ok":false,"error":"permission denied: ..."}`（不退化为普通执行失败）
+> - HTTP `/v1/tools/{name}/execute` 与 `/execute_stream`：HTTP `403`，JSON `{"error":"permission denied","code":"PERMISSION_DENIED","detail":"..."}`（流式同样在开始前返回 403）
+> - gRPC `ExecuteTool` 与 `ExecuteToolStream`：`google.rpc.Code.PERMISSION_DENIED`（`tonic::Code::PermissionDenied`），消息 `permission denied: ...`
+> - MCP `tools/call`：JSON-RPC error `code=-32003`，`message="permission denied: ..."`，`data.code="PERMISSION_DENIED"`
+>
+> 其它工具错误仍按既有传输语义（HTTP 500、gRPC Internal、MCP `tool_error` result、stdio `执行失败: ...`）。SD-03/SD-05 仍 OPEN；本表不表示 Critical 共识已强制。
 
 > **觅食终止**（`LowInformationGain`/`MaxPagesReached`/`ZeroGainStreak`）不视为错误——单步 200 OK + `stop_reason` 元数据；流式正常关闭 SSE 连接。
 

@@ -1,6 +1,6 @@
 //! RuntimeLoader — 主二进制唯一受支持的插件加载/执行调度层（2026-12-30）
 //!
-//! 设计目标（Foundation 第 3 单）：
+//! 设计目标（Foundation 第 3 单 + Security-1）：
 //! 1. 统一 runtime：`.wasm` → `WasmTool` + `WasmSandbox`；沙箱方言 `.js` → `RuntimeJsTool` + `JsSandbox`。
 //!    三种传输（stdio/http/grpc）共享同一个 `ToolRegistry`，执行都走同一条 `Tool` trait 路径。
 //! 2. 禁止静默回落：统一 runtime 不可用/不支持/加载失败/执行失败时给出具名错误并失败结束；
@@ -9,14 +9,21 @@
 //!    `--trust-layer <TOOL>` 显式列出（`TrustedProcessEntry`）时才注册 `TrustedProcessTool`。
 //!    信任层在加载决策前静态判定，不是 loader 失败后的 fallback；信任层不做权限强制
 //!    （SD-03/SD-05 仍 OPEN），只把“走旧外部进程”变成可见、可审计、默认关闭的选择。
+//! 4. 单一权限门（Security-1）：统一 runtime 在加载与执行前调用
+//!    `tentacle_core::permission::PermissionGate`；非法/不支持的权限声明或未强制能力具名拒绝，
+//!    注册 `PermissionDeniedTool` 保留索引但不可执行。trust-layer 回执显式为
+//!    `permissions_enforced=false`（非沙箱、不强制 permissions）。
 //!
-//! 注意：权限声明（network/filesystem/execute）、Critical 共识、调用方认证不在本模块实现范围。
+//! 注意：完整 network allowlist / 资源配额硬接线归 Security-2；Critical 共识/调用方认证归 SD-05。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tentacle_core::error::ToolError;
 use tentacle_core::manifest::{verify_file_integrity, Manifest};
+use tentacle_core::permission::{
+    ExecutionSurface, PermissionDeniedTool, PermissionGate, UnifiedRuntimeKind,
+};
 use tentacle_core::registry::{ScanReport, ToolRegistry};
 use tentacle_core::tool::{ExecutionRequest, OutputChunk, Tool, ToolOutput};
 use tentacle_js::JsSandbox;
@@ -186,6 +193,12 @@ impl RuntimeLoader {
     }
 
     fn load_wasm(&self, manifest: &Manifest, exe_path: &Path) -> (RuntimeRoute, String, Arc<dyn Tool>) {
+        if let Err(e) = PermissionGate::authorize(
+            manifest,
+            ExecutionSurface::UnifiedRuntime(UnifiedRuntimeKind::Wasm),
+        ) {
+            return self.permission_denied(manifest, e.to_string());
+        }
         let Some(sandbox) = &self.wasm_sandbox else {
             return self.rejected(
                 manifest,
@@ -232,6 +245,13 @@ impl RuntimeLoader {
                 exe_path,
                 "legacy_node_script: 使用 Node/CommonJS 主机能力，不属于沙箱 JS 方言".to_string(),
             );
+        }
+
+        if let Err(e) = PermissionGate::authorize(
+            manifest,
+            ExecutionSurface::UnifiedRuntime(UnifiedRuntimeKind::JsSandbox),
+        ) {
+            return self.permission_denied(manifest, e.to_string());
         }
 
         let Some(sandbox) = &self.js_sandbox else {
@@ -282,6 +302,10 @@ impl RuntimeLoader {
                 format!("integrity_check_failed: {e}（不回落外部进程）"),
             );
         }
+        // 显式信任层：放行但回执明确 permissions 不强制、非沙箱（不检查/不执行声明）。
+        if let Err(e) = PermissionGate::authorize(manifest, ExecutionSurface::TrustLayer) {
+            return self.permission_denied(manifest, e.to_string());
+        }
         let tool = TrustedProcessTool::new(
             manifest.clone(),
             exe_path.to_path_buf(),
@@ -290,7 +314,23 @@ impl RuntimeLoader {
         );
         (
             RuntimeRoute::TrustLayer,
-            format!("显式信任层：{}（{}）", entry.tool, entry.reason),
+            format!(
+                "显式信任层：{}（{}）；permissions 不强制、非沙箱（operator opt-in）",
+                entry.tool, entry.reason
+            ),
+            Arc::new(tool),
+        )
+    }
+
+    fn permission_denied(
+        &self,
+        manifest: &Manifest,
+        detail: String,
+    ) -> (RuntimeRoute, String, Arc<dyn Tool>) {
+        let tool = PermissionDeniedTool::new(manifest.clone(), detail.clone());
+        (
+            RuntimeRoute::NamedReject,
+            format!("permission_denied: {detail}"),
             Arc::new(tool),
         )
     }
@@ -354,7 +394,12 @@ impl Tool for RuntimeJsTool {
         &self.manifest
     }
 
+    fn execution_surface(&self) -> ExecutionSurface {
+        ExecutionSurface::UnifiedRuntime(UnifiedRuntimeKind::JsSandbox)
+    }
+
     fn execute(&self, req: ExecutionRequest) -> Result<ToolOutput, ToolError> {
+        PermissionGate::authorize(&self.manifest, self.execution_surface())?;
         eprintln!(
             "[runtime] execute tool={} route=unified-runtime runtime=js-sandbox",
             self.manifest.name
@@ -363,11 +408,12 @@ impl Tool for RuntimeJsTool {
         let output = self
             .sandbox
             .execute_with_params(&self.js_code, &self.manifest, timeout_ms, &req.params)
-            .map_err(|e| {
-                ToolError::ExecutionFailed(format!(
+            .map_err(|e| match e {
+                tentacle_js::JsError::PermissionDenied(msg) => ToolError::PermissionDenied(msg),
+                other => ToolError::ExecutionFailed(format!(
                     "runtime_js_sandbox[tool={}]: {}（统一 runtime 失败，不回落外部进程）",
-                    self.manifest.name, e
-                ))
+                    self.manifest.name, other
+                )),
             })?;
         // 沙箱 JS 方言约定返回 JSON 字符串（`JSON.stringify(...)`）作为 ToolOutput.data；
         // 非 JSON 字符串保留在 value 下，不改变原有 JsTool 的兼容包装。
@@ -392,6 +438,10 @@ impl Tool for RejectedTool {
 
     fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    fn execution_surface(&self) -> ExecutionSurface {
+        ExecutionSurface::NamedReject
     }
 
     fn execute(&self, _req: ExecutionRequest) -> Result<ToolOutput, ToolError> {
@@ -452,12 +502,19 @@ impl Tool for TrustedProcessTool {
         &self.manifest
     }
 
+    fn execution_surface(&self) -> ExecutionSurface {
+        ExecutionSurface::TrustLayer
+    }
+
     fn execute(&self, req: ExecutionRequest) -> Result<ToolOutput, ToolError> {
         use std::process::Command;
 
+        // 显式信任层：权限门放行但回执明确 permissions_enforced=false；不伪装成沙箱/权限强制。
+        let receipt = PermissionGate::authorize(&self.manifest, ExecutionSurface::TrustLayer)?;
         eprintln!(
-            "[trust-layer] execute tool={} route=trust-layer reason={} executable={}",
+            "[trust-layer] execute tool={} route=trust-layer permission_enforced={} non_sandbox=true reason={} executable={}",
             self.manifest.name,
+            receipt.permissions_enforced,
             self.reason,
             self.executable_path.display()
         );
@@ -511,14 +568,20 @@ mod tests {
     use std::collections::HashMap;
     use tempfile::tempdir;
 
-    fn write_plugin(dir: &Path, name: &str, executable: &str, source: &str) {
+    fn write_plugin_with_extra(
+        dir: &Path,
+        name: &str,
+        executable: &str,
+        source: &str,
+        extra: serde_json::Value,
+    ) {
         let exe_path = dir.join(executable);
         if let Some(parent) = exe_path.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(&exe_path, source).unwrap();
         let hash = tentacle_core::manifest::compute_sha256(source.as_bytes());
-        let manifest = serde_json::json!({
+        let mut manifest = serde_json::json!({
             "name": name,
             "version": "1.0.0",
             "description": "test plugin",
@@ -527,11 +590,20 @@ mod tests {
             "parameters_schema": {},
             "timeout_ms": 5000
         });
+        if let (Some(obj), Some(extra_obj)) = (manifest.as_object_mut(), extra.as_object()) {
+            for (k, v) in extra_obj {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
         std::fs::write(
             dir.join(format!("{name}.manifest.json")),
             serde_json::to_string_pretty(&manifest).unwrap(),
         )
         .unwrap();
+    }
+
+    fn write_plugin(dir: &Path, name: &str, executable: &str, source: &str) {
+        write_plugin_with_extra(dir, name, executable, source, serde_json::json!({}));
     }
 
     fn req(name: &str, params: serde_json::Value) -> ExecutionRequest {
@@ -660,5 +732,197 @@ mod tests {
         assert!(!looks_like_legacy_node(
             "JSON.stringify({series: globalThis.__tentacle_params__.x})"
         ));
+    }
+
+    #[test]
+    fn sandbox_js_unsupported_permissions_are_named_reject_and_never_run() {
+        let cases = [
+            ("js_net", serde_json::json!({"network": ["example.com"]}), "unsupported_permission[network]"),
+            ("js_fs", serde_json::json!({"filesystem": ["read:/tmp/example"]}), "unsupported_permission[filesystem]"),
+            ("js_exec", serde_json::json!({"execute": true}), "unsupported_permission[execute]"),
+            ("js_mem", serde_json::json!({"max_memory_mb": 32}), "unsupported_permission[resources]"),
+            ("js_cpu", serde_json::json!({"max_cpu_time_ms": 1000}), "unsupported_permission[resources]"),
+        ];
+        for (name, permissions, marker) in cases {
+            let dir = tempdir().unwrap();
+            let source = "JSON.stringify({ran: true})";
+            write_plugin_with_extra(
+                dir.path(),
+                name,
+                &format!("{name}.js"),
+                source,
+                serde_json::json!({"permissions": permissions}),
+            );
+            let loader = RuntimeLoader::new(dir.path())
+                .with_js_sandbox(Arc::new(JsSandbox::default()));
+            let mut registry = ToolRegistry::with_plugin_dir(dir.path());
+            let report = loader.load_all(&mut registry).unwrap();
+            let entry = report.entries.iter().find(|e| e.tool == name).unwrap();
+            assert_eq!(entry.route, RuntimeRoute::NamedReject, "{name}");
+            assert!(entry.detail.contains("permission_denied"), "{name}: {}", entry.detail);
+            assert!(entry.detail.contains(marker), "{name}: {}", entry.detail);
+
+            // 索引保留但执行必须返回 PermissionDenied，且日志不得出现统一 runtime 执行。
+            assert!(registry.contains(name));
+            let tool = registry.get_tool(name).unwrap();
+            let err = tool.execute(req(name, serde_json::json!({}))).unwrap_err();
+            assert!(matches!(err, ToolError::PermissionDenied(_)), "{name}: {err}");
+            let msg = err.to_string();
+            assert!(msg.contains("permission_denied"), "{name}: {msg}");
+            assert!(msg.contains(marker), "{name}: {msg}");
+            assert!(!msg.contains("ran"), "{name}: {msg}");
+        }
+    }
+
+    #[test]
+    fn malformed_permission_declaration_is_named_reject_at_load() {
+        let dir = tempdir().unwrap();
+        write_plugin_with_extra(
+            dir.path(),
+            "bad_net",
+            "bad_net.js",
+            "JSON.stringify({ok:true})",
+            serde_json::json!({"permissions": {"network": ["bad host"]}}),
+        );
+        let loader = RuntimeLoader::new(dir.path())
+            .with_js_sandbox(Arc::new(JsSandbox::default()));
+        let mut registry = ToolRegistry::with_plugin_dir(dir.path());
+        let report = loader.load_all(&mut registry).unwrap();
+        let entry = report.entries.iter().find(|e| e.tool == "bad_net").unwrap();
+        assert_eq!(entry.route, RuntimeRoute::NamedReject);
+        assert!(entry.detail.contains("invalid_permission_declaration[network]"), "{}", entry.detail);
+        let err = registry
+            .get_tool("bad_net")
+            .unwrap()
+            .execute(req("bad_net", serde_json::json!({})))
+            .unwrap_err();
+        assert!(matches!(err, ToolError::PermissionDenied(_)));
+    }
+
+    #[test]
+    fn wasm_permission_gate_allows_existing_preopen_path_and_denies_unsupported() {
+        const SIMPLE_WAT: &str = r#"
+(module
+  (func (export "call") (result i32)
+    i32.const 42
+  )
+)
+"#;
+        let dir = tempdir().unwrap();
+        let fs_dir = tempdir().unwrap();
+        write_plugin_with_extra(
+            dir.path(),
+            "wasm_fs",
+            "wasm_fs.wasm",
+            SIMPLE_WAT,
+            serde_json::json!({
+                "permissions": {
+                    "filesystem": [format!("read:{}", fs_dir.path().display())]
+                }
+            }),
+        );
+        let sandbox = Arc::new(WasmSandbox::new().unwrap());
+        let loader = RuntimeLoader::new(dir.path()).with_wasm_sandbox(sandbox.clone());
+        let mut registry = ToolRegistry::with_plugin_dir(dir.path());
+        let report = loader.load_all(&mut registry).unwrap();
+        let entry = report.entries.iter().find(|e| e.tool == "wasm_fs").unwrap();
+        assert_eq!(entry.route, RuntimeRoute::UnifiedRuntime("wasm"), "{}", entry.detail);
+        let out = registry
+            .get_tool("wasm_fs")
+            .unwrap()
+            .execute(req("wasm_fs", serde_json::json!({})))
+            .unwrap();
+        assert!(out.ok);
+        assert_eq!(out.data.unwrap()["exit_code"], 42);
+
+        // 同一个 WASM runtime 声明 network（本单无可核强制点）→ 加载即具名拒绝。
+        write_plugin_with_extra(
+            dir.path(),
+            "wasm_net",
+            "wasm_net.wasm",
+            SIMPLE_WAT,
+            serde_json::json!({"permissions": {"network": ["example.com"]}}),
+        );
+        let loader = RuntimeLoader::new(dir.path()).with_wasm_sandbox(sandbox);
+        let mut registry = ToolRegistry::with_plugin_dir(dir.path());
+        let report = loader.load_all(&mut registry).unwrap();
+        let entry = report.entries.iter().find(|e| e.tool == "wasm_net").unwrap();
+        assert_eq!(entry.route, RuntimeRoute::NamedReject);
+        assert!(entry.detail.contains("unsupported_permission[network]"), "{}", entry.detail);
+        let err = registry
+            .get_tool("wasm_net")
+            .unwrap()
+            .execute(req("wasm_net", serde_json::json!({})))
+            .unwrap_err();
+        assert!(matches!(err, ToolError::PermissionDenied(_)));
+    }
+
+    #[test]
+    fn wasm_listed_in_trust_layer_does_not_switch_route() {
+        let dir = tempdir().unwrap();
+        write_plugin(dir.path(), "wasm_tool", "wasm_tool.wasm", "\0asm\x01\0\0\0");
+        let loader = RuntimeLoader::new(dir.path()).with_trusted_process_tools(vec![
+            TrustedProcessEntry {
+                tool: "wasm_tool".to_string(),
+                reason: "must not override unified runtime".to_string(),
+            },
+        ]);
+        let mut registry = ToolRegistry::with_plugin_dir(dir.path());
+        let report = loader.load_all(&mut registry).unwrap();
+        let entry = report.entries.iter().find(|e| e.tool == "wasm_tool").unwrap();
+        assert_eq!(entry.route, RuntimeRoute::NamedReject);
+        assert!(entry.detail.contains("runtime_unavailable"), "{}", entry.detail);
+        assert_eq!(report.unused_trusted_requests, vec!["wasm_tool"]);
+    }
+
+    #[test]
+    fn trust_layer_runs_despite_permission_declarations_and_is_marked_not_enforced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let script = "#!/bin/sh\nprintf '{\"trusted\":true}'\n";
+        write_plugin_with_extra(
+            dir.path(),
+            "legacy_trust",
+            "legacy_trust.sh",
+            script,
+            serde_json::json!({
+                "permissions": {
+                    "network": ["example.com"],
+                    "filesystem": ["read"],
+                    "execute": false,
+                    "max_memory_mb": 1,
+                    "max_cpu_time_ms": 1
+                }
+            }),
+        );
+        let mut perms = std::fs::metadata(dir.path().join("legacy_trust.sh"))
+            .unwrap()
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(dir.path().join("legacy_trust.sh"), perms).unwrap();
+
+        let trusted = RuntimeLoader::new(dir.path()).with_trusted_process_tools(vec![
+            TrustedProcessEntry {
+                tool: "legacy_trust".to_string(),
+                reason: "unit-test explicit opt-in".to_string(),
+            },
+        ]);
+        let mut registry = ToolRegistry::with_plugin_dir(dir.path());
+        let report = trusted.load_all(&mut registry).unwrap();
+        let entry = report
+            .entries
+            .iter()
+            .find(|e| e.tool == "legacy_trust")
+            .unwrap();
+        assert_eq!(entry.route, RuntimeRoute::TrustLayer);
+        assert!(entry.detail.contains("permissions 不强制"), "{}", entry.detail);
+        assert!(entry.detail.contains("非沙箱"), "{}", entry.detail);
+        let out = registry
+            .get_tool("legacy_trust")
+            .unwrap()
+            .execute(req("legacy_trust", serde_json::json!({})))
+            .unwrap();
+        assert!(out.ok);
+        assert_eq!(out.data.unwrap()["trusted"], true);
     }
 }

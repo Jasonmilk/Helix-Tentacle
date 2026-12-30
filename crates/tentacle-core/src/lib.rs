@@ -8,6 +8,7 @@
 //! - 修正4：ConsensusHook trait（Standalone/Helix/Mcp 动态适配）
 
 pub mod manifest;
+pub mod permission;
 pub mod tool;
 pub mod registry;
 pub mod redact;
@@ -23,6 +24,11 @@ pub mod plugin_watcher;
 pub use manifest::{
     Manifest, ManifestIndex, Integrity, ForagingConfig, Permission, SecurityLevel,
     RequiresIdentity, PlatformSupport,
+};
+pub use permission::{
+    execute_authorized, execute_stream_authorized, validate_manifest_identity,
+    validate_scanned_manifest, ExecutionSurface, PermissionDeniedTool, PermissionGate,
+    PermissionReceipt, UnifiedRuntimeKind,
 };
 pub use tool::{Tool, ToolOutput, OutputChunk, ExecutionRequest, StopReason};
 pub use registry::ToolRegistry;

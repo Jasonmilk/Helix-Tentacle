@@ -64,6 +64,8 @@ pub enum WasmError {
     PreopenDir(String),
     #[error("资源限制触发: {0}")]
     ResourceLimit(String),
+    #[error("权限拒绝: {0}")]
+    PermissionDenied(String),
 }
 
 /// 解析 Manifest filesystem 权限配置
@@ -220,6 +222,13 @@ impl WasmSandbox {
         manifest: &Manifest,
         quota: &tentacle_core::ResourceQuota,
     ) -> Result<WasmOutput, WasmError> {
+        if let Err(e) = tentacle_core::permission::PermissionGate::authorize_runtime_capabilities(
+            manifest,
+            tentacle_core::permission::UnifiedRuntimeKind::Wasm,
+        ) {
+            return Err(WasmError::PermissionDenied(e.to_string()));
+        }
+
         #[cfg(feature = "runtime")]
         {
             use tentacle_core::{AtomicResourceLimiter, ResourceLimiter};

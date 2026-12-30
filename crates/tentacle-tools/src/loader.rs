@@ -14,6 +14,7 @@ use tentacle_core::error::ToolError;
 #[cfg(any(feature = "wasm", feature = "js"))]
 use tentacle_core::manifest::verify_file_integrity;
 use tentacle_core::manifest::Manifest;
+use tentacle_core::permission::{ExecutionSurface, PermissionDeniedTool, PermissionGate, UnifiedRuntimeKind};
 use tentacle_core::registry::{ScanReport, ToolRegistry};
 use tentacle_core::tool::Tool;
 use std::path::{Path, PathBuf};
@@ -84,13 +85,22 @@ impl PluginLoader {
         // 2. 对每个已注册的 Manifest，加载执行体并创建 Tool
         let names: Vec<String> = registry.index().iter().map(|m| m.name.clone()).collect();
         for name in &names {
-            if let Some(manifest) = registry.get_manifest(name) {
-                let manifest = manifest.clone();
+            if let Some(manifest) = registry.get_manifest(name).cloned() {
                 match self.load_tool(&manifest) {
                     Ok(tool) => {
                         // 注册工具（如果尚未注册）
                         if registry.get_tool(name).is_none() {
                             let _ = registry.register_tool(tool);
+                        }
+                    }
+                    Err(ToolError::PermissionDenied(reason)) => {
+                        // 权限拒绝也保留 manifest 索引，但注册不可执行的占位工具。
+                        eprintln!("[PluginLoader] 权限拒绝工具 {}: {}", name, reason);
+                        if registry.get_tool(name).is_none() {
+                            let _ = registry.register_tool(Arc::new(PermissionDeniedTool::new(
+                                manifest,
+                                reason,
+                            )));
                         }
                     }
                     Err(e) => {
@@ -139,6 +149,10 @@ impl PluginLoader {
         manifest: &Manifest,
         exe_path: &Path,
     ) -> Result<Arc<dyn Tool>, ToolError> {
+        PermissionGate::authorize(
+            manifest,
+            ExecutionSurface::UnifiedRuntime(UnifiedRuntimeKind::Wasm),
+        )?;
         let sandbox = self.wasm_sandbox.as_ref().ok_or_else(|| {
             ToolError::ExecutionFailed("WASM 沙箱未初始化".to_string())
         })?;
@@ -173,6 +187,10 @@ impl PluginLoader {
         manifest: &Manifest,
         exe_path: &Path,
     ) -> Result<Arc<dyn Tool>, ToolError> {
+        PermissionGate::authorize(
+            manifest,
+            ExecutionSurface::UnifiedRuntime(UnifiedRuntimeKind::JsSandbox),
+        )?;
         let sandbox = self.js_sandbox.as_ref().ok_or_else(|| {
             ToolError::ExecutionFailed("JS 沙箱未初始化".to_string())
         })?;
@@ -272,5 +290,48 @@ mod tests {
         let output = tool.execute(req).unwrap();
         assert!(output.ok);
         assert_eq!(output.data.unwrap()["value"], "42");
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn test_plugin_loader_permission_denied_registers_non_executable_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        let js_code = "1 + 41";
+        std::fs::write(dir.path().join("denied.js"), js_code).unwrap();
+        let hash = tentacle_core::manifest::compute_sha256(js_code.as_bytes());
+        let manifest_json = serde_json::json!({
+            "name": "denied",
+            "version": "1.0.0",
+            "description": "denied by unified permission gate",
+            "executable": "denied.js",
+            "integrity": {"algorithm": "sha256", "hash": hash},
+            "parameters_schema": {},
+            "timeout_ms": 5000,
+            "permissions": {"network": ["example.com"]}
+        });
+        std::fs::write(
+            dir.path().join("denied.manifest.json"),
+            serde_json::to_string_pretty(&manifest_json).unwrap(),
+        )
+        .unwrap();
+
+        let loader = PluginLoader::new(dir.path())
+            .with_js_sandbox(Arc::new(JsSandbox::default()));
+        let mut registry = ToolRegistry::with_plugin_dir(dir.path());
+        loader.load_all(&mut registry).unwrap();
+        // 索引仍在，但工具是权限拒绝占位，执行返回 PermissionDenied。
+        assert!(registry.contains("denied"));
+        let tool = registry.get_tool("denied").expect("placeholder registered");
+        let err = tool
+            .execute(tentacle_core::tool::ExecutionRequest {
+                tool: "denied".into(),
+                params: serde_json::json!({}),
+                identity_labels: std::collections::HashMap::new(),
+                trace_id: None,
+                seen_entropy_bloom: None,
+            })
+            .unwrap_err();
+        assert!(matches!(err, ToolError::PermissionDenied(_)));
+        assert!(err.to_string().contains("unsupported_permission[network]"), "{err}");
     }
 }

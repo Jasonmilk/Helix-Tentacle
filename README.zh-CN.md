@@ -15,14 +15,14 @@ Tentacle 是一把"刀"——独立、可组合、自带说明书（Manifest）�
 - **自带说明书**：每个工具携带完整 Manifest（声明与执行体分离，SHA-256 密码学绑定）
 - **身份流转**：凭证标签流转（`identity_label`），不存储任何明文凭证
 - **渐进式觅食**：信息增益评估器 + 已见熵布隆过滤器，信息饱和即止
-- **沙箱安全**：完整性校验/运行时隔离/自动脱敏/孤儿沙箱防御（Manifest `permissions` 声明尚未成为强制安全边界——SD-03/SD-05 仍 **OPEN**，见下）
+- **沙箱安全**：完整性校验/运行时隔离/自动脱敏/孤儿沙箱防御；受支持执行路径已接入单一默认拒绝权限门（Security-1），但 `network` allowlist、资源配额硬接线与 Critical 共识/调用方认证仍未完成（SD-03 未全部关闭 / SD-05 OPEN；trust-layer 为显式 opt-in 且**不强制** `permissions`）
 - **共识可选**：动态共识适配（Standalone 终端确认 / Helix CAP / MCP 回调）
 
 ## 分支说明
 
 | 分支 | 内容 | 状态 |
 |---|---|---|
-| **`rs`**（当前） | Rust 重构版，phyt-DNA 方法论治理 | **P6 生态联调进行中（M1.5 grpc+fixture 完成；统一 runtime loader 2026-12-30）**（164 tests 通过） |
+| **`rs`**（当前） | Rust 重构版，phyt-DNA 方法论治理 | **P6 生态联调进行中（M1.5 grpc+fixture 完成；统一 runtime loader + Security-1 权限门 2026-12-30）**（190 tests 通过） |
 | **`main`** | 早期 Python 版 | **保留为哲学历史参考**（历史永不删除，按需加载） |
 
 ## 阶段总览
@@ -72,12 +72,14 @@ Tentacle 是一把"刀"——独立、可组合、自带说明书（Manifest）�
 | `.wasm` | 统一 runtime：`WasmTool` + `WasmSandbox`（`route=unified-runtime runtime=wasm`） | 加载前校验完整性；沙箱不可用/加载失败 → 具名拒绝，绝不回落外部进程 |
 | 沙箱方言 `.js` | 统一 runtime：`RuntimeJsTool` + `JsSandbox`（`route=unified-runtime runtime=js-sandbox`） | 参数注入 `__tentacle_params__`，脚本返回 JSON；进程内执行，无 Node |
 | 旧 Node/CommonJS `.js` 或其他外部执行体 | 默认**具名拒绝**（`runtime_rejected`，原因 `legacy_node_script` / `unsupported_executable_extension`） | Manifest 仍可发现/索引；绝不启动进程 |
-| 上述旧执行体由 `--trust-layer <TOOL>` 显式列名（可重复，默认空） | 显式信任层：`TrustedProcessTool`（`route=trust-layer`） | 启动日志列出成员与理由（`trust-layer 成员 tool=... reason=...`），执行日志 `[trust-layer] execute ...`；**不是沙箱**，不做权限强制 |
+| 上述旧执行体由 `--trust-layer <TOOL>` 显式列名（可重复，默认空） | 显式信任层：`TrustedProcessTool`（`route=trust-layer`） | 启动日志列出成员与理由（`trust-layer 成员 tool=... reason=...`），执行日志 `[trust-layer] execute ... permission_enforced=false non_sandbox=true`；**不是沙箱**，不做权限强制 |
 
+- **单一权限门（Security-1，2026-12-30）**：`tentacle_core::permission::PermissionGate` 是唯一权限决策点；stdio、HTTP（`/execute` + `/execute_stream`）、gRPC（`ExecuteTool` + `ExecuteToolStream`）、MCP `tools/call`、`RuntimeLoader`、`PluginLoader`、内置工具与沙箱库入口全部调用它。受支持 `unified-runtime` 路径上，无强制点的声明在副作用前具名拒绝：`network`（allowlist 属 Security-2）、`execute:true`、`max_memory_mb`/`max_cpu_time_ms`（配额接线属 Security-2）、非 WASM 的 `filesystem`；WASM `filesystem` 保留既有 preopen 强制；空权限纯计算继续允许。非法权限条目与空名 manifest 在加载/注册时拒绝；`PermissionDenied` 映射为 HTTP 403 JSON `code=PERMISSION_DENIED`、gRPC `Code::PermissionDenied`、MCP JSON-RPC error `-32003`（`data.code=PERMISSION_DENIED`）、stdio `permission denied:`。
+- **信任层边界（ADR-0002 保持不变，ADR-0003 重申）**：信任层成员是操作者静态显式 opt-in；其 manifest `permissions` **不被检查/不强制**（权限门回执显式 `permissions_enforced=false`，且成员不是沙箱）。`targeted_scraper`（`NativeHttp`）在 Security-1 阶段一律于出网前拒绝，待 Security-2 allowlist 实现后放开。
 - **禁止静默回落**：统一 runtime 不可用/加载失败/执行失败均返回具名错误（`runtime_unavailable`、`runtime_load_failed`、`runtime_js_sandbox` 等）并失败结束，不尝试 ProcessTool/Node 兜底；信任层在加载前静态判定，不是 loader 失败后的 fallback。
 - **当前 fixtures 处置**：`calc`/`numbers`/`rate` 已迁移为沙箱 JS（`calc` 为纯 JS 算术，无 `python3` 依赖）；`weather`/`web_search`/`fs-mcp.*` 保持 legacy Node，仍可发现/索引，默认**具名拒绝**（仅显式 `--trust-layer <name>` 才走信任层）。
-- **SD-03 / SD-05 仍 OPEN**：本次未实现权限声明（`network`/`filesystem`/`execute`/资源限制）强制、默认拒绝权限策略、Critical 共识或 Tuck 调用方认证；信任层不执行这些声明；`fs-mcp.*` 仍声明 `execute:false`/只读文件系统，其旧 Node 桥只有显式信任时才运行。
-- 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md` 与 `docs/spec/safety.md`。
+- **SD-03 / SD-05 仍 OPEN**：Security-1（SD-03 选项 C Phase 1）只关闭单一权限门/默认拒绝/传输一致性这一刀；完整 `network` allowlist、资源配额硬接线与 WASM 文件系统路径硬化（Security-2）、受控 CLI（CLI-1，须先验收 Security-1）、Critical 共识与 Tuck 调用方认证（SD-05）均未实现。信任层不强制这些声明；`fs-mcp.*` 仍声明 `execute:false`/只读文件系统，其旧 Node 桥只有显式信任时才运行。
+- 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md`、`docs/decisions/ADR-0003-permission-gate-default-deny-and-trust-layer-boundary.md` 与 `docs/spec/safety.md`。
 
 ## 生态对齐链
 

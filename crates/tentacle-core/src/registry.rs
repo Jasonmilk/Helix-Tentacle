@@ -4,6 +4,7 @@
 
 use crate::error::RegistryError;
 use crate::manifest::{verify_file_integrity, Manifest, ManifestIndex};
+use crate::permission::{validate_manifest_identity, validate_scanned_manifest};
 use crate::tool::Tool;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -62,6 +63,7 @@ impl ToolRegistry {
 
     /// 注册工具 Manifest（T2：手动注册；T3+：从插件目录扫描）
     pub fn register_manifest(&mut self, manifest: Manifest) -> Result<(), RegistryError> {
+        validate_manifest_identity(&manifest).map_err(RegistryError::InvalidManifest)?;
         if self.manifests.contains_key(&manifest.name) {
             return Err(RegistryError::Duplicate(manifest.name.clone()));
         }
@@ -72,6 +74,12 @@ impl ToolRegistry {
     /// 注册已实例化的工具（用于内置工具或测试）
     pub fn register_tool(&mut self, tool: Arc<dyn Tool>) -> Result<(), RegistryError> {
         let name = tool.name().to_string();
+        validate_manifest_identity(tool.manifest()).map_err(RegistryError::InvalidManifest)?;
+        if name.trim().is_empty() {
+            return Err(RegistryError::InvalidManifest(
+                "manifest name is required".to_string(),
+            ));
+        }
         if self.tools.contains_key(&name) {
             return Err(RegistryError::Duplicate(name));
         }
@@ -261,6 +269,14 @@ impl ToolRegistry {
                 }
             };
 
+            if let Err(reason) = validate_scanned_manifest(&manifest) {
+                report.skipped.push(SkippedEntry {
+                    manifest_path: path.to_path_buf(),
+                    reason: format!("invalid manifest: {}", reason),
+                });
+                continue;
+            }
+
             if let Err(e) = verify_file_integrity(&manifest, &dir) {
                 report.skipped.push(SkippedEntry {
                     manifest_path: path.to_path_buf(),
@@ -444,6 +460,34 @@ mod tests {
         let report = reg.scan_plugins().unwrap();
         assert_eq!(report.scanned, 1); // 只有 .manifest.json 被扫描
         assert_eq!(report.registered, 1);
+    }
+
+    #[test]
+    fn scan_plugins_skips_manifest_with_empty_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("noname.js"), b"1 + 1").unwrap();
+        let hash = crate::manifest::compute_sha256(b"1 + 1");
+        let manifest_json = serde_json::json!({
+            "name": "",
+            "version": "1.0.0",
+            "description": "unnamed",
+            "executable": "noname.js",
+            "integrity": {"algorithm": "sha256", "hash": hash},
+            "parameters_schema": {}
+        });
+        std::fs::write(
+            dir.path().join("noname.manifest.json"),
+            serde_json::to_string_pretty(&manifest_json).unwrap(),
+        )
+        .unwrap();
+        let mut reg = ToolRegistry::with_plugin_dir(dir.path());
+        let report = reg.scan_plugins().unwrap();
+        assert_eq!(report.scanned, 1);
+        assert_eq!(report.registered, 0);
+        assert_eq!(report.skipped.len(), 1);
+        assert!(report.skipped[0].reason.contains("manifest name is required"), "{:?}", report.skipped);
+        assert!(reg.is_empty());
+        assert!(reg.register_manifest(Manifest::default()).is_err());
     }
 
     #[test]

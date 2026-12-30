@@ -5,8 +5,9 @@
 
 use tentacle_core::error::ToolError;
 use tentacle_core::manifest::Manifest;
+use tentacle_core::permission::{ExecutionSurface, PermissionGate, UnifiedRuntimeKind};
 use tentacle_core::tool::{ExecutionRequest, Tool, ToolOutput};
-use tentacle_wasm::{WasmSandbox, WasmOutput};
+use tentacle_wasm::{WasmError, WasmSandbox, WasmOutput};
 
 /// WASM 工具执行器
 ///
@@ -62,7 +63,12 @@ impl Tool for WasmTool {
         &self.manifest
     }
 
+    fn execution_surface(&self) -> ExecutionSurface {
+        ExecutionSurface::UnifiedRuntime(UnifiedRuntimeKind::Wasm)
+    }
+
     fn execute(&self, _req: ExecutionRequest) -> Result<ToolOutput, ToolError> {
+        PermissionGate::authorize(&self.manifest, self.execution_surface())?;
         eprintln!(
             "[runtime] execute tool={} route=unified-runtime runtime=wasm",
             self.manifest.name
@@ -71,7 +77,10 @@ impl Tool for WasmTool {
         let output = self
             .sandbox
             .execute(&self.wasm_bytes, &self.manifest, timeout_ms)
-            .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+            .map_err(|e| match e {
+                WasmError::PermissionDenied(msg) => ToolError::PermissionDenied(msg),
+                other => ToolError::ExecutionFailed(other.to_string()),
+            })?;
         Ok(self.convert_output(output))
     }
 }
