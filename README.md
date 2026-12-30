@@ -22,7 +22,7 @@ Tentacle is a "blade" — independent, composable, self-describing (Manifest). I
 
 | Branch | Content | Status |
 |---|---|---|
-| **`rs`** (current) | Rust rebuild, governed by phyt-DNA methodology | **P6 ecosystem integration in progress (M1.5 grpc+fixture done; unified runtime loader + Security-1 permission gate 2026-12-30)** (190 tests passing) |
+| **`rs`** (current) | Rust rebuild, governed by phyt-DNA methodology | **P6 ecosystem integration in progress (M1.5 grpc+fixture done; unified runtime loader + Security-1 permission gate + CLI-1 controlled CLI 2026-12-30)** (199 tests passing) |
 | **`main`** | early Python version | **kept as philosophical history reference** (history never deleted, loaded on demand) |
 
 ## Stage Overview
@@ -78,8 +78,9 @@ The main `tentacle` binary now wires in `tentacle-tools::RuntimeLoader` once at 
 - **Trust-layer boundary (unchanged by ADR-0002, restated in ADR-0003)**: trust-layer members are static operator opt-in; their manifest `permissions` are **not checked or enforced** (the gate receipt is explicitly `permissions_enforced=false`, and a member is not a sandbox). `targeted_scraper` (`NativeHttp`) is denied before any network access in Security-1 until the Security-2 allowlist lands.
 - **No silent fallback**: unified runtime unavailable / load failure / execution failure returns a named error (`runtime_unavailable`, `runtime_load_failed`, `runtime_js_sandbox`, …) and never retries through `ProcessTool`/Node. Trust-layer routing is decided statically before loading, not after a loader failure.
 - **Current fixture dispositions**: `calc`, `numbers`, `rate` are sandbox-JS plugins (`calc` is pure-JS arithmetic, no `python3`); `weather`, `web_search`, `fs-mcp.*` remain legacy Node scripts — discoverable/indexed, **named reject by default** (opt-in via `--trust-layer <name>` only).
-- **SD-03 / SD-05 remain OPEN**: Security-1 (SD-03 option C Phase 1) only closes the single permission gate/default-deny/transport consistency slice; full `network` allowlists, resource-quota wiring and WASM filesystem path hardening (Security-2), controlled CLI (CLI-1, after Security-1 acceptance), Critical consensus and Tuck caller authentication (SD-05) are not implemented. The trust layer ignores `permissions`; `fs-mcp.*` still declares `execute:false`/read-only filesystem while its legacy Node bridge only runs when explicitly trusted.
-- See `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md`, `docs/decisions/ADR-0003-permission-gate-default-deny-and-trust-layer-boundary.md` and `docs/spec/safety.md`.
+- **Controlled CLI (CLI-1, 2026-12-30, ADR-0004 Active)**: an operator-only `--cli-config <PATH>` flag registers a `trust-layer` `ControlledCliTool` (`route=trust-layer`, `permissions_enforced=false`, `non_sandbox=true`). It is **off by default** — no environment variable, manifest, request parameter or loader failure can enable/fallback to it; invalid config or tool-name conflict fails closed at startup (`exit(1)`) before serving. It enforces a static command allowlist (absolute executable `program`, shell/proxy basenames forbidden; whole-token argv templates, never a shell), structured requests `{"command":"<alias>","args":{...}}` with unknown fields (`cwd`/`env`/`shell`/…) and invalid argv denied by name before spawn, fixed `cwd` in the configured `workspace_root` with `path_params` escape/symlink rejection, env allowlist via `env_clear`, timeout + combined stdout/stderr byte cap, structured `ToolOutput` (exit code, stdout, stderr, duration, trust-layer markers), and one JSON audit line per call on stderr (`[controlled-cli] audit ...`, sensitive param names redacted, env values never logged). It is **not a sandbox** and does **not** enforce manifest `permissions`; it does not close SD-03 or SD-05.
+- **SD-03 / SD-05 remain OPEN**: Security-1 (SD-03 option C Phase 1) only closes the single permission gate/default-deny/transport consistency slice; full `network` allowlists, resource-quota wiring and WASM filesystem path hardening (Security-2), Critical consensus and Tuck caller authentication (SD-05) are not implemented. CLI-1 delivers only the trust-layer controlled CLI (accepted, ADR-0004 Active), not Security-2/SD-05. The trust layer ignores `permissions`; `fs-mcp.*` still declares `execute:false`/read-only filesystem while its legacy Node bridge only runs when explicitly trusted.
+- See `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md`, `docs/decisions/ADR-0003-permission-gate-default-deny-and-trust-layer-boundary.md`, `docs/decisions/ADR-0004-controlled-cli-trust-layer-boundary.md` and `docs/spec/safety.md`.
 
 ## Ecosystem Alignment Chain
 
@@ -138,6 +139,9 @@ echo '{"tool":"mock","params":{"input":"test"}}' | ./target/release/tentacle
 # legacy Node/external executable fixtures are named-rejected by default;
 # opt in explicitly (audited; not a sandbox — SD-03/SD-05 OPEN):
 ./target/release/tentacle --transport stdio --plugins-dir ./fixtures --trust-layer weather
+
+# opt-in controlled CLI (trust-layer; off by default; not a sandbox; CLI-1):
+./target/release/tentacle --transport stdio --cli-config ./cli-config.json
 ```
 
 ## Document Navigation

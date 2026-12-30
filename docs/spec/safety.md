@@ -7,9 +7,10 @@
 > - 主二进制已统一走 `tentacle-tools::RuntimeLoader`：`.wasm` → `WasmTool` + `WasmSandbox`；沙箱方言 `.js` → `RuntimeJsTool` + `JsSandbox`（参数 `__tentacle_params__`，返回 JSON）；stdio/http/grpc 共用同一 registry。
 > - 旧 Node/CommonJS 或外部可执行体：默认注册 `RejectedTool`，执行返回具名 `runtime_rejected` 错误（仍保留 manifest 发现/索引）；只有操作者显式 `--trust-layer <TOOL>` 登记才注册 `TrustedProcessTool`（启动/执行日志含 `route=trust-layer` / `[trust-layer]`、`permission_enforced=false`、`non_sandbox=true`；理由为 operator opt-in）。信任层不是 loader 失败后的 fallback，也不是沙箱，且**不检查/不强制 `permissions`**。
 > - **单一权限门（Security-1）**：`tentacle-core::permission::PermissionGate` 是唯一权限语义实现；stdio、HTTP（`/execute` + `/execute_stream`）、gRPC（`ExecuteTool` + `ExecuteToolStream`）、MCP `tools/call`、`RuntimeLoader`、`PluginLoader`、内置工具与 WASM/JS 沙箱库入口均在副作用前调用。受支持 `unified-runtime` 路径上：WASM 允许空权限纯计算与 `filesystem` preopen（保留既有 WASI 强制），拒绝 `network`/`execute:true`/资源上限；JS 沙箱与 Library 仅允许空权限纯计算，任何 `network`/`filesystem`/`execute:true`/资源上限声明均具名 `PermissionDenied`；`NativeHttp`（`targeted_scraper`）在 Security-2 实现 network allowlist 前一律于出网前拒绝；空名/空 executable/非法权限声明拒绝。`PermissionDenied` 经传输层映射为可识别错误：HTTP 403 `code=PERMISSION_DENIED`（含流式）、gRPC `Code::PermissionDenied`（含流式）、MCP JSON-RPC `-32003`（`data.code=PERMISSION_DENIED`）、stdio `permission denied:`。
+> - **受控 CLI（CLI-1，2026-12-30，ADR-0004 Active）**：仅显式 `--cli-config <PATH>` 启用的 `trust-layer` `ControlledCliTool`（`route=trust-layer`、`permissions_enforced=false`、`non_sandbox=true`）；默认不构造/不注册/不可发现，不读环境变量/manifest/请求/loader 回落，配置/注册失败启动期 `exit(1)`。它只提供静态 allowlist（program 绝对路径可执行 + 拒绝 shell/代理 basename；argv 整 token 占位符、无 shell）、结构化请求（拒绝 `cwd`/`env`/`shell` 等未知字段与非法 argv）、固定工作区 cwd 与 `path_params` 逃逸/符号链接拒绝、`env_clear` + `env_allowlist`、超时与 stdout+stderr 合计上限、结构化输出和每调用一行 stderr JSON 审计（敏感参数名脱敏、不记录 env 值）。**不是沙箱，不强制 manifest permissions，也不关闭 SD-03/SD-05**。
 > - 统一 runtime 不可用/加载失败/执行失败/权限拒绝一律具名失败结束，**不会**回落到 ProcessTool/外部进程；权限拒绝的 sandbox/JS 以 `PermissionDeniedTool` 保留索引但不可执行。
-> - **SD-03 / SD-05 仍未关闭**：Security-1 只完成“单一权限门/默认拒绝/传输一致性/trust-layer 边界”这一阶段；完整 `network` allowlist、资源配额硬接线与 WASM 文件系统路径硬化（Security-2）、受控 CLI（CLI-1，须先验收 Security-1）、Critical 共识、Tuck 调用方认证（SD-05）均未完成。下文“安全策略引擎/宿主代签/动态共识”等仍属设计目标；`fs-mcp.*` 声明的 `execute:false`/只读文件系统在信任层不被强制。
-> - 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md` 与 `docs/decisions/ADR-0003-permission-gate-default-deny-and-trust-layer-boundary.md`。
+> - **SD-03 / SD-05 仍未关闭**：Security-1 只完成“单一权限门/默认拒绝/传输一致性/trust-layer 边界”这一阶段；完整 `network` allowlist、资源配额硬接线与 WASM 文件系统路径硬化（Security-2）、Critical 共识、Tuck 调用方认证（SD-05）均未完成。CLI-1 只交付 trust-layer 受控 CLI（已验收，ADR-0004 Active），不等于 Security-2/SD-05。下文“安全策略引擎/宿主代签/动态共识”等仍属设计目标；`fs-mcp.*` 声明的 `execute:false`/只读文件系统在信任层不被强制。
+> - 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md`、`docs/decisions/ADR-0003-permission-gate-default-deny-and-trust-layer-boundary.md` 与 `docs/decisions/ADR-0004-controlled-cli-trust-layer-boundary.md`。
 
 ## 一、安全层总览
 
@@ -46,7 +47,7 @@
 当前强制口径（`tentacle-core::permission::PermissionGate`，唯一决策点）：
 - **默认拒绝**：未声明/空权限只允许纯计算；声明了权限但没有实际强制点的路径返回具名 `PermissionDenied`，不静默放行、不降级为 advisory。
 - **WASM 统一 runtime**：`filesystem` 走既有 WASI preopen 强制（校验条目语法）；`network`、`execute:true`、`max_memory_mb`/`max_cpu_time_ms: Some` 均拒绝。**JS 沙箱 / Library**：只允许空权限纯计算；上述任意声明均拒绝。`NativeHttp`（`targeted_scraper`）：Security-2 前一律拒绝。非法条目（空 network、空/未知 filesystem 条目等）与空名 manifest 拒绝。
-- **trust-layer 例外（显式边界，不是强制）**：操作者 `--trust-layer` 登记的旧执行体不做声明检查/强制，回执固定 `permissions_enforced=false` 并标注非沙箱；`fs-mcp.*` 的 `execute:false`/只读文件系统声明在该层不生效。
+- **trust-layer 例外（显式边界，不是强制）**：操作者 `--trust-layer` 登记的旧执行体与 `--cli-config` 登记的 `ControlledCliTool` 不做声明检查/强制，回执固定 `permissions_enforced=false` 并标注非沙箱；`fs-mcp.*` 的 `execute:false`/只读文件系统声明在该层不生效。
 - **错误具名**：HTTP 403 JSON `code=PERMISSION_DENIED`、gRPC `Code::PermissionDenied`、MCP JSON-RPC `-32003` `data.code=PERMISSION_DENIED`、stdio `permission denied:`；拒绝发生在工具执行/参数解析/出网之前。
 - 仍属后续单：`network` allowlist（Security-2）、资源配额硬接线与 WASM paths 硬化（Security-2）、全局策略引擎、调用方认证（SD-05）。
 
@@ -61,6 +62,8 @@
 ### 2.5 审计日志与脱敏
 记录：时间/调用者/工具名/参数（脱敏）/凭证（脱敏）/时长/结果/资源。
 脱敏管道：Manifest `sensitive_fields` + 通用敏感关键词（cookie/token/api_key/authorization/private_key）。**默认开启、不可绕过。**
+
+受控 CLI（CLI-1）每次调用额外向 stderr 写单行 JSON：`[controlled-cli] audit {"tool","decision","command","argv","cwd","exit_code","duration_ms","route":"trust-layer","permissions_enforced":false,"non_sandbox":true,"reason"}`；allow/error 记录解析后 argv，敏感参数名（secret/token/password/passwd/api_key/apikey/authorization/cookie/credential/private_key，大小写不敏感）值替换为 `<redacted>`，deny 的 argv 为 null；不记录 env 值、完整请求 params、stdout/stderr 内容。操作者不得把凭据放入 CLI 静态 config 字面量；敏感动态参数应使用符合标记的占位符名或避免进入 argv。
 
 ### 2.6 孤儿沙箱防御
 客户端断开 → `SandboxStream::drop()` → `CancellationToken.cancel()` + `AtomicBool` 翻转 → 沙箱强制终止（协程/epoch/SIGKILL）→ 审计。
@@ -89,6 +92,13 @@ allowed_network_domains = ["api.weibo.com", "www.zhihu.com"]
 allow_file_write = false
 require_consensus_for = ["critical"]
 ```
+
+### 2.9 受控 CLI（CLI-1，trust-layer，ADR-0004 Active）
+- **默认关闭**：仅主二进制 `--cli-config <PATH>` 显式加载；无环境变量开关、无 manifest/请求/loader 回落；配置非法或同名冲突启动期 `exit(1)`，不启动传输服务。
+- **静态 allowlist**：commands 为 `name/program/argv/path_params`；program 必须绝对路径、存在、普通文件、Unix 可执行，canonicalize 后 basename 拒绝 shell/代理（sh/bash/zsh/dash/ksh/fish/csh/tcsh/cmd/powershell/pwsh/env/xargs/sudo/su/doas）；argv 模板只允许字面量与整 token `{param}`，混合模板/未知字段/通配 env 名拒绝。
+- **执行约束**：请求仅允许 `command` + 可选 `args`；未知顶层字段（含 `cwd`/`env`/`shell`）与非法/缺失/多余/超长/NUL argv 均在 spawn 前 `PermissionDenied` 具名拒绝；子进程 cwd 固定 canonical `workspace_root`，`path_params` 拒绝绝对路径、`..`/根、控制字符、悬空符号链接与 canonicalize 后越界链接；`env_clear` 后仅传 `env_allowlist` 中变量；stdin null；超时 `kill`；stdout+stderr 合计超过 `max_output_bytes` 终止并具名失败。
+- **边界**：`Tool::execution_surface() = TrustLayer`，`execute` 复用 `PermissionGate::authorize`，回执 `permissions_enforced=false`；合成 manifest 的 `permissions.execute=true` 仅为声明，trust-layer 不强制。**不是沙箱**；被登记的 program 仍拥有宿主进程能力；超时/超限只回收直接子进程，daemonize 的孙进程属操作者信任范围。
+- **测试与证据**：`tentacle-tools` 5 个单元测试 + `tentacle` 4 个真实主二进制 E2E（stdio + HTTP，默认关闭 canary、显式 allowlist、未登记/非法 argv/路径逃逸/env/超时/输出上限/审计脱敏/shell program fail-closed）；故障注入 F1–F4 均先红后恢复绿；测试与故障注入记录见 CLI-1 交付报告与本地证据目录（不随仓提交）。
 
 ## 三、零信任凭证（安全红线）
 

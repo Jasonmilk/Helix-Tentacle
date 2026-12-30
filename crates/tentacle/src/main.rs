@@ -20,7 +20,7 @@ use tentacle_core::{
     ToolError,
 };
 use tentacle_js::JsSandbox;
-use tentacle_tools::{RuntimeLoader, TrustedProcessEntry};
+use tentacle_tools::{ControlledCliTool, RuntimeLoader, TrustedProcessEntry};
 use tentacle_transport_http::{router, AppState};
 use tentacle_wasm::WasmSandbox;
 use tracing::{error, info, warn};
@@ -56,6 +56,14 @@ struct Args {
     /// 没有这个显式登记时，旧外部执行体一律具名拒绝（不静默回落）。
     #[arg(long = "trust-layer", value_name = "TOOL")]
     trust_layer: Vec<String>,
+
+    /// 受控 CLI 配置（显式 opt-in，默认不启用、不暴露）
+    ///
+    /// 仅当显式提供该 flag 时才加载配置并注册 trust-layer 受控 CLI 工具；
+    /// 不读取环境变量、不由 manifest/请求参数/loader 失败自动启用或回落。
+    /// 未提供时 CLI 工具不可发现、不可执行。
+    #[arg(long = "cli-config", value_name = "PATH")]
+    cli_config: Option<String>,
 }
 
 #[tokio::main]
@@ -142,6 +150,31 @@ async fn main() {
         }
     } else {
         info!("未指定插件目录：以空注册表运行");
+    }
+
+    // 受控 CLI（CLI-1）：仅操作者显式 --cli-config 才注册；解析/注册失败即退出，不启动服务、不回落。
+    if let Some(ref cli_config_path) = args.cli_config {
+        match ControlledCliTool::from_config_file(std::path::Path::new(cli_config_path)) {
+            Ok(tool) => {
+                let tool_name = tool.config().tool_name().to_string();
+                let command_count = tool.config().command_count();
+                info!(
+                    "controlled-cli 启用 tool={} route=trust-layer permissions_enforced=false non_sandbox=true commands={} config={}",
+                    tool_name, command_count, cli_config_path
+                );
+                if let Err(e) = registry.register_tool(Arc::new(tool)) {
+                    error!(
+                        "controlled-cli 注册失败: {}（不启动服务，不回落；检查工具名冲突）",
+                        e
+                    );
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                error!("controlled-cli 配置加载失败: {}（不启动服务，不回落）", e);
+                std::process::exit(1);
+            }
+        }
     }
 
     info!("已注册工具数: {}", registry.len());

@@ -22,7 +22,7 @@ Tentacle 是一把"刀"——独立、可组合、自带说明书（Manifest）�
 
 | 分支 | 内容 | 状态 |
 |---|---|---|
-| **`rs`**（当前） | Rust 重构版，phyt-DNA 方法论治理 | **P6 生态联调进行中（M1.5 grpc+fixture 完成；统一 runtime loader + Security-1 权限门 2026-12-30）**（190 tests 通过） |
+| **`rs`**（当前） | Rust 重构版，phyt-DNA 方法论治理 | **P6 生态联调进行中（M1.5 grpc+fixture 完成；统一 runtime loader + Security-1 权限门 + CLI-1 受控 CLI 2026-12-30）**（199 tests 通过） |
 | **`main`** | 早期 Python 版 | **保留为哲学历史参考**（历史永不删除，按需加载） |
 
 ## 阶段总览
@@ -78,8 +78,9 @@ Tentacle 是一把"刀"——独立、可组合、自带说明书（Manifest）�
 - **信任层边界（ADR-0002 保持不变，ADR-0003 重申）**：信任层成员是操作者静态显式 opt-in；其 manifest `permissions` **不被检查/不强制**（权限门回执显式 `permissions_enforced=false`，且成员不是沙箱）。`targeted_scraper`（`NativeHttp`）在 Security-1 阶段一律于出网前拒绝，待 Security-2 allowlist 实现后放开。
 - **禁止静默回落**：统一 runtime 不可用/加载失败/执行失败均返回具名错误（`runtime_unavailable`、`runtime_load_failed`、`runtime_js_sandbox` 等）并失败结束，不尝试 ProcessTool/Node 兜底；信任层在加载前静态判定，不是 loader 失败后的 fallback。
 - **当前 fixtures 处置**：`calc`/`numbers`/`rate` 已迁移为沙箱 JS（`calc` 为纯 JS 算术，无 `python3` 依赖）；`weather`/`web_search`/`fs-mcp.*` 保持 legacy Node，仍可发现/索引，默认**具名拒绝**（仅显式 `--trust-layer <name>` 才走信任层）。
-- **SD-03 / SD-05 仍 OPEN**：Security-1（SD-03 选项 C Phase 1）只关闭单一权限门/默认拒绝/传输一致性这一刀；完整 `network` allowlist、资源配额硬接线与 WASM 文件系统路径硬化（Security-2）、受控 CLI（CLI-1，须先验收 Security-1）、Critical 共识与 Tuck 调用方认证（SD-05）均未实现。信任层不强制这些声明；`fs-mcp.*` 仍声明 `execute:false`/只读文件系统，其旧 Node 桥只有显式信任时才运行。
-- 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md`、`docs/decisions/ADR-0003-permission-gate-default-deny-and-trust-layer-boundary.md` 与 `docs/spec/safety.md`。
+- **受控 CLI（CLI-1，2026-12-30，ADR-0004 Active）**：仅操作者显式 `--cli-config <PATH>` 才注册 `trust-layer` `ControlledCliTool`（`route=trust-layer`、`permissions_enforced=false`、`non_sandbox=true`）。**默认完全关闭**：环境变量、manifest、请求参数、loader 失败都不能启用/回落；配置非法或工具名冲突启动期 fail-closed（`exit(1)`），不启动传输服务。约束包括：静态命令 allowlist（program 必须是绝对路径可执行文件，拒绝 shell/代理 basename；argv 只接受整 token 占位符，绝不经 shell）、结构化请求 `{"command":"<alias>","args":{...}}`（`cwd`/`env`/`shell` 等未知字段或非法 argv 在 spawn 前具名拒绝）、子进程 cwd 固定配置的 `workspace_root` 且 `path_params` 拒绝逃逸/符号链接、`env_clear` 后仅 `env_allowlist`、超时与 stdout+stderr 合计输出上限、结构化 `ToolOutput`（exit_code/stdout/stderr/duration/trust-layer 标记）、每次调用 stderr 单行 JSON 审计（`[controlled-cli] audit ...`，敏感参数名脱敏、不记录 env 值）。它**不是沙箱**、**不强制 manifest permissions**；不宣称完成 SD-03/SD-05。
+- **SD-03 / SD-05 仍 OPEN**：Security-1（SD-03 选项 C Phase 1）只关闭单一权限门/默认拒绝/传输一致性这一刀；完整 `network` allowlist、资源配额硬接线与 WASM 文件系统路径硬化（Security-2）、Critical 共识与 Tuck 调用方认证（SD-05）均未实现。CLI-1 只交付 trust-layer 受控 CLI（已验收，ADR-0004 Active），不等于 Security-2/SD-05。信任层不强制这些声明；`fs-mcp.*` 仍声明 `execute:false`/只读文件系统，其旧 Node 桥只有显式信任时才运行。
+- 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md`、`docs/decisions/ADR-0003-permission-gate-default-deny-and-trust-layer-boundary.md`、`docs/decisions/ADR-0004-controlled-cli-trust-layer-boundary.md` 与 `docs/spec/safety.md`。
 
 ## 生态对齐链
 
@@ -134,6 +135,9 @@ echo '{"tool":"mock","params":{"input":"test"}}' | ./target/release/tentacle
 
 # 旧 Node/外部执行体 fixtures 默认具名拒绝；只有显式登记才走信任层（审计日志可查；非沙箱）
 ./target/release/tentacle --transport stdio --plugins-dir ./fixtures --trust-layer weather
+
+# 显式启用受控 CLI（trust-layer；默认关闭；不是沙箱；CLI-1）：
+./target/release/tentacle --transport stdio --cli-config ./cli-config.json
 ```
 
 ## 文档导航

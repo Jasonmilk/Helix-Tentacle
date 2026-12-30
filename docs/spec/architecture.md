@@ -52,7 +52,8 @@ plugins/
 - 统一 runtime 不可用/加载失败/执行失败返回具名错误，不回落 ProcessTool/外部进程。
 - **Security-1 单一权限门（2026-12-30）**：`tentacle_core::permission::PermissionGate` 是唯一权限决策点；加载期（`RuntimeLoader`/`PluginLoader`）与执行前（stdio、HTTP `/execute` 与 `/execute_stream`、gRPC `ExecuteTool` 与 `ExecuteToolStream`、MCP `tools/call`、内置工具及 WASM/JS 沙箱库入口）统一先过门。受支持 `unified-runtime` 路径对无强制点的非空能力声明（`network`、`execute:true`、资源上限、非 WASM `filesystem`）与非法/空名 manifest 具名 `PermissionDenied`/跳过；WASM `filesystem` 保留既有 preopen 强制；空权限纯计算允许；`NativeHttp` 在 Security-2 前一律拒绝。拒绝的工具以 `PermissionDeniedTool` 保留索引但不可执行，无副作用。传输层统一映射：HTTP 403（含流式）、gRPC `PermissionDenied`（含流式）、MCP `-32003`、stdio `permission denied:`。
 - **trust-layer 边界**：显式 `--trust-layer` 成员不检查/不强制 `permissions`（回执 `permissions_enforced=false`，日志含 `non_sandbox=true`），不是沙箱也不是 fallback；`.wasm`/沙箱 JS 即便列名也不切层。
-- 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md` 与 `docs/decisions/ADR-0003-permission-gate-default-deny-and-trust-layer-boundary.md`；SD-03 未全部关闭（Security-2 的 network allowlist/配额/路径硬化未做），SD-05（Critical 共识/调用方认证）仍 OPEN。
+- **受控 CLI（CLI-1，2026-12-30，ADR-0004 Active）**：仅 `--cli-config <PATH>` 显式启用；主二进制在 loader 完成后构造并注册 `ControlledCliTool`（`route=trust-layer`、`execution_surface=TrustLayer`、`permissions_enforced=false`、`non_sandbox=true`）；未传 flag 时完全不构造/注册，不读环境变量/manifest/请求，也不因 loader 失败回落。配置解析/校验/注册失败（含同名冲突）`error!` + `exit(1)`，不启动传输。静态 commands allowlist（program 绝对路径可执行并拒绝 shell/代理 basename；argv 只接受整 token 占位符、绝不经过 shell）、请求仅 `command`+`args`（未知字段/非法 argv/越界 `path_params` 在 spawn 前具名拒绝）、cwd 固定 `workspace_root`、`env_clear`+`env_allowlist`、stdin null、超时 kill 与 stdout+stderr 合计上限、结构化 `ToolOutput`、每调用一行 stderr JSON 审计（敏感参数名脱敏、不记录 env 值）。复用 Security-1 `PermissionGate`；不是沙箱、不强制 manifest permissions、不替代 SD-03/SD-05。
+- 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md`、`docs/decisions/ADR-0003-permission-gate-default-deny-and-trust-layer-boundary.md` 与 `docs/decisions/ADR-0004-controlled-cli-trust-layer-boundary.md`；SD-03 未全部关闭（Security-2 的 network allowlist/配额/路径硬化未做），SD-05（Critical 共识/调用方认证）仍 OPEN；CLI-1 仅交付 trust-layer 受控 CLI（已验收，ADR-0004 Active）。
 
 ### 3.3 渐进式觅食评估器（T07）
 ```rust
@@ -103,6 +104,8 @@ pub struct ForagingEvaluator {
 | 旧 Node/外部执行体未列入 `--trust-layer` | `runtime_rejected` 具名拒绝，manifest 仍可发现/索引 |
 | 传输层端口冲突 | 仅该传输层不可用 |
 | 权限声明/非法/空名 manifest（Security-1 已接入） | 受支持路径具名 `PermissionDenied`/扫描跳过，拒绝先于副作用；HTTP 403（含流式）/gRPC PermissionDenied（含流式）/MCP -32003/stdio `permission denied:`；trust-layer 显式 opt-in 例外：不强制 `permissions`、非沙箱 |
+| `--cli-config` 配置非法/注册冲突（CLI-1） | 启动期 `error!` + `exit(1)`，不启动传输服务、不回落/不自动启用；未传 flag 时 CLI 不存在（默认关闭） |
+| 受控 CLI 请求越界/未登记/超时/输出超限（CLI-1） | spawn 前具名 `PermissionDenied`（HTTP 403/gRPC PermissionDenied/MCP -32003/stdio permission denied）；运行期 `ExecutionFailed` 具名 `cli_timeout`/`cli_output_limit_exceeded`/`cli_spawn_failed`；不回落 |
 | 权限声明（未覆盖部分：network allowlist/配额/WASM 路径硬化） | **SD-03 未全部关闭（Security-2 待做）**；`targeted_scraper` 在 Security-2 前一律拒绝 |
 | Critical 共识 / 调用方认证（设计目标） | **SD-05 OPEN：尚未完成** |
 | Manifest 校验失败 | 拒绝该工具，不影响已注册 |

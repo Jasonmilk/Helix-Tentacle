@@ -61,6 +61,21 @@ MCP 协议标准的 `tools/call` 请求支持 `_meta` 扩展字段，Tentacle �
 
 **完整 JSON Schema 校验**（后续优化）：引入 `jsonschema` crate，支持 `enum`/`pattern`/`minimum`/`maximum`/`items` 等完整约束。
 
+### 1.3 受控 CLI 工具契约（CLI-1，trust-layer，ADR-0004 Active）
+
+仅当主二进制显式传入 `--cli-config <PATH>` 时，工具以配置的 `tool_name`（默认示例 `controlled_cli`）注册并可发现；未传时不存在，不因环境变量/manifest/请求/loader 失败出现或回落。
+
+请求参数（严格 object，仅允许 `command` 和可选 `args`）：
+
+```json
+{ "command": "<allowlist alias>", "args": { "<placeholder>": "<string>" } }
+```
+
+- 未知顶层字段（`cwd`/`env`/`shell`/其它）→ `PermissionDenied`，具名 `cli_invalid_request[unexpected_param=...]`；未登记命令 → `cli_command_not_allowed[command=...]`；参数缺失/多余/非字符串/超过 `max_arg_bytes`/含 NUL → `cli_argv_invalid[...]`；`path_params` 绝对路径/`..`/符号链接逃逸/悬空链接 → `cli_workspace_escape[...]`。上述拒绝均在 spawn 前发生，经传输层映射为 HTTP 403 `code=PERMISSION_DENIED`、gRPC `Code::PermissionDenied`、MCP `-32003` `data.code=PERMISSION_DENIED`、stdio `permission denied:`。
+- 执行成功或进程以非零退出码结束均返回 `ToolOutput.success`，`data` 字段：`command`、`exit_code`、`success`、`stdout`、`stderr`、`duration_ms`、`route="trust-layer"`、`permissions_enforced=false`、`non_sandbox=true`。超时/输出（stdout+stderr 合计）超限/启动失败返回 `ExecutionFailed` 具名 `cli_timeout[command=... timeout_ms=...]`、`cli_output_limit_exceeded[command=... stream=... limit_bytes=...]`、`cli_spawn_failed[command=...]`，按既有非权限错误语义传输（HTTP 500 等）。
+- 每次调用向 stderr 写单行 JSON 审计 `[controlled-cli] audit ...`（allow/deny/error；含 tool/decision/command/argv/cwd/exit_code/duration_ms/route/permissions_enforced/non_sandbox/reason；敏感参数名值脱敏为 `<redacted>`，deny 时 argv 为 null；不写 env 值/完整请求 params/stdout/stderr 内容）。
+- `ControlledCliTool` 的 `execution_surface` 为 `TrustLayer`，执行前经 `PermissionGate` 取得 `permissions_enforced=false` 回执；**不强制 manifest permissions、不是沙箱**。本契约不宣称完成 SD-03/SD-05。
+
 ## 二、凭证标签流转契约（T05，四修正 1）
 
 ### 2.1 请求契约
@@ -107,7 +122,7 @@ Tentacle 的 gRPC 传输层语义与 CI-144（生态血液语言）对齐：
 | CI-144 层 | Tentacle 对应 | 说明 |
 |---|---|---|
 | **INTENT-7**（意图语义） | `ExecuteToolRequest.tool` + `params` | 工具名即意图动词，params 即意图参数 |
-| **CAPABILITY-13**（能力认证） | Manifest `security_level` + `permissions` | 工具能力声明，Anaphase 据此决定是否需要 HITL；Security-1（2026-12-30）起 Tentacle 在受支持执行路径按声明过单一权限门（无强制点的非空声明具名拒绝；trust-layer 成员不强制 `permissions`，SD-03 未全部关闭） |
+| **CAPABILITY-13**（能力认证） | Manifest `security_level` + `permissions` | 工具能力声明，Anaphase 据此决定是否需要 HITL；Security-1（2026-12-30）起 Tentacle 在受支持执行路径按声明过单一权限门（无强制点的非空声明具名拒绝；trust-layer 成员含 CLI-1 `ControlledCliTool` 不强制 `permissions`，SD-03 未全部关闭） |
 | **BIND-19**（传输绑定） | gRPC 二进制帧（生产环境）/ JSON（调试） | 双模通信，二进制极致节能，JSON 白盒可观测 |
 | **INTENT-7-SECURE**（安全层） | `identity_labels` + Tuck 物理注入 | 凭证标签流转，明文凭证永不进入 Tentacle 内存 |
 
@@ -148,6 +163,8 @@ Tentacle 的 gRPC 传输层语义与 CI-144（生态血液语言）对齐：
 > - HTTP `/v1/tools/{name}/execute` 与 `/execute_stream`：HTTP `403`，JSON `{"error":"permission denied","code":"PERMISSION_DENIED","detail":"..."}`（流式同样在开始前返回 403）
 > - gRPC `ExecuteTool` 与 `ExecuteToolStream`：`google.rpc.Code.PERMISSION_DENIED`（`tonic::Code::PermissionDenied`），消息 `permission denied: ...`
 > - MCP `tools/call`：JSON-RPC error `code=-32003`，`message="permission denied: ..."`，`data.code="PERMISSION_DENIED"`
+>
+> CLI-1 受控 CLI 的 allowlist/参数/路径拒绝同样返回 `PermissionDenied` 并复用上述四传输映射；其超时/输出上限/启动失败为 `ExecutionFailed`，按既有非权限错误传输语义。
 >
 > 其它工具错误仍按既有传输语义（HTTP 500、gRPC Internal、MCP `tool_error` result、stdio `执行失败: ...`）。SD-03/SD-05 仍 OPEN；本表不表示 Critical 共识已强制。
 
