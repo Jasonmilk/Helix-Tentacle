@@ -8,6 +8,10 @@ license.workspace = true
 name = "tentacle"
 path = "src/main.rs"
 
+[[bin]]
+name = "tentacle-operator"
+path = "src/bin/tentacle-operator.rs"
+
 [dependencies]
 tentacle-core = { path = "../tentacle-core" }
 tentacle-tools = { path = "../tentacle-tools", features = ["runtime"] }

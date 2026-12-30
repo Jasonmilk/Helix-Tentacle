@@ -13,7 +13,8 @@
 //!
 //! Security-2 起：NativeHttp 的 network allowlist、WASM filesystem preopen 语法/路径约束、
 //! WASM/JS 的 max_memory_mb/max_cpu_time_ms 资源声明已接入真实强制点；未接入的能力仍具名拒绝。
-//! Critical 共识/调用方认证（SD-05）仍 OPEN。
+//! SD-05 起：所有执行路径在权限门之后共享同一个持久化 Critical 人工批准门与 freeze 停止门；
+//! 本模块不自行批准任何 Critical 请求，NamedReject 不创建待批。
 
 use crate::error::ToolError;
 use crate::manifest::Manifest;
@@ -451,25 +452,32 @@ impl Tool for PermissionDeniedTool {
 /// `NamedReject` 占位工具自身已经返回具名拒绝（`runtime_rejected` /
 /// `PermissionDenied`），直接调用以保留其更具体的错误信息。
 pub fn execute_authorized(tool: &dyn Tool, req: ExecutionRequest) -> Result<ToolOutput, ToolError> {
+    // 顺序：freeze → 权限门 → Critical 批准门 → 执行。
+    // 权限门拒绝的工具不会创建待批请求；批准前没有任何工具副作用。
+    crate::security::check_freeze()?;
     match tool.execution_surface() {
         ExecutionSurface::NamedReject => tool.execute(req),
         surface => {
             let _receipt = PermissionGate::authorize(tool.manifest(), surface)?;
-            tool.execute(req)
+            crate::security::guard_direct_execution(tool.manifest(), &req)?;
+            crate::security::with_guarded_execution(|| tool.execute(req))
         }
     }
 }
 
 /// 流式执行统一入口（语义同 `execute_authorized`）。
+/// 批准门与副作用检查先于建立/返回任何流。
 pub fn execute_stream_authorized(
     tool: &dyn Tool,
     req: ExecutionRequest,
 ) -> Result<Box<dyn Iterator<Item = OutputChunk> + Send>, ToolError> {
+    crate::security::check_freeze()?;
     match tool.execution_surface() {
         ExecutionSurface::NamedReject => tool.execute_stream(req),
         surface => {
             let _receipt = PermissionGate::authorize(tool.manifest(), surface)?;
-            tool.execute_stream(req)
+            crate::security::guard_direct_execution(tool.manifest(), &req)?;
+            crate::security::with_guarded_execution(|| tool.execute_stream(req))
         }
     }
 }

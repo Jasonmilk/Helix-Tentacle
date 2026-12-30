@@ -16,14 +16,19 @@
 //!
 //! 传输层：stdio（每行一个 JSON-RPC 消息）
 //! 后续可扩展：HTTP/SSE 传输层
+//!
+//! SD-05：stdio 视为本机父进程启动通道（本地父子信任边界），不经过网络认证；
+//! `tools/call` 与其他传输共用同一个 freeze/权限/Critical 批准门。任何未来的网络 MCP
+//! 入口必须先接入每调用方密钥认证（当前 crate 不存在网络 MCP 入口）。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tentacle_core::approval::{CallerIdentity, SecurityRuntime};
+use tentacle_core::execute_authorized_with_context;
 use tentacle_core::manifest::{Manifest, ManifestIndex, SecurityLevel};
-use tentacle_core::permission::execute_authorized;
 use tentacle_core::registry::ToolRegistry;
 use tentacle_core::tool::{ExecutionRequest, Tool, ToolOutput};
 use tentacle_core::ToolError;
@@ -35,6 +40,8 @@ pub struct McpServer {
     registry: Arc<Mutex<ToolRegistry>>,
     server_name: String,
     server_version: String,
+    /// 持久 Critical 审批/停止态运行时（可选；未配置时 Critical fail-closed）。
+    security: Option<Arc<SecurityRuntime>>,
 }
 
 impl McpServer {
@@ -43,7 +50,13 @@ impl McpServer {
             registry: Arc::new(Mutex::new(registry)),
             server_name: "helix-tentacle".to_string(),
             server_version: env!("CARGO_PKG_VERSION").to_string(),
+            security: None,
         }
+    }
+
+    pub fn with_security_runtime(mut self, security: Option<Arc<SecurityRuntime>>) -> Self {
+        self.security = security;
+        self
     }
 
     /// 注册已实例化的工具（用于内置工具或测试）
@@ -181,6 +194,12 @@ impl McpServer {
             .as_str()
             .map(|s| s.to_string());
 
+        // SD-05：审批 resume 句柄（机器可读 pending 返回后由原调用方在 _meta 回传）；
+        // 是否有效由核心批准门验证，这里只做字段提取。
+        let approval_handle = params["_meta"]["approvalHandle"]
+            .as_str()
+            .map(|s| s.to_string());
+
         let registry = self.registry.lock().unwrap();
         let tool = match registry.get_tool(tool_name) {
             Some(t) => t.clone(),
@@ -211,10 +230,18 @@ impl McpServer {
             seen_entropy_bloom,
         };
 
-        // 执行工具（统一先过权限门；同步阻塞，在 tokio 任务中执行）
+        // 执行工具（freeze → 权限门 → Critical 批准门统一在核心入口内；同步阻塞）
         let tool_clone = tool.clone();
+        let security = self.security.clone();
+        let caller_identity = CallerIdentity::mcp_stdio();
         let result = tokio::task::spawn_blocking(move || {
-            execute_authorized(tool_clone.as_ref(), execution_req)
+            execute_authorized_with_context(
+                tool_clone.as_ref(),
+                execution_req,
+                security,
+                caller_identity,
+                approval_handle,
+            )
         })
         .await;
 
@@ -224,6 +251,39 @@ impl McpServer {
                 code: -32003,
                 message: format!("permission denied: {}", detail),
                 data: Some(json!({ "code": "PERMISSION_DENIED" })),
+            }),
+            Ok(Err(ToolError::ApprovalPending(challenge))) => Err(JsonRpcError {
+                code: -32004,
+                message: "approval pending".to_string(),
+                data: Some(json!({
+                    "code": "APPROVAL_PENDING",
+                    "request_id": challenge.request_id,
+                    "handle": challenge.handle,
+                    "expires_at_ms": challenge.expires_at_ms,
+                    "action_fingerprint": challenge.action_fingerprint,
+                    "tool": challenge.tool,
+                    "critical_reason": challenge.critical_reason,
+                })),
+            }),
+            Ok(Err(ToolError::ApprovalDenied(detail))) => Err(JsonRpcError {
+                code: -32005,
+                message: format!("approval denied: {}", detail),
+                data: Some(json!({ "code": "APPROVAL_DENIED", "detail": detail })),
+            }),
+            Ok(Err(ToolError::ExecutionFrozen(detail))) => Err(JsonRpcError {
+                code: -32006,
+                message: format!("execution frozen: {}", detail),
+                data: Some(json!({ "code": "EXECUTION_FROZEN", "detail": detail })),
+            }),
+            Ok(Err(ToolError::ApprovalUnavailable(detail))) => Err(JsonRpcError {
+                code: -32007,
+                message: format!("approval unavailable: {}", detail),
+                data: Some(json!({ "code": "APPROVAL_UNAVAILABLE", "detail": detail })),
+            }),
+            Ok(Err(ToolError::SecurityStateUnavailable(detail))) => Err(JsonRpcError {
+                code: -32008,
+                message: format!("security state unavailable: {}", detail),
+                data: Some(json!({ "code": "SECURITY_STATE_UNAVAILABLE", "detail": detail })),
             }),
             Ok(Err(e)) => Ok(tool_error(&format!("Execution failed: {}", e))),
             Err(e) => Ok(tool_error(&format!("Task join error: {}", e))),
@@ -814,5 +874,113 @@ mod tests {
         assert!(err.message.contains("permission denied"), "{}", err.message);
         assert!(err.message.contains("unsupported_permission[network]"), "{}", err.message);
         assert_eq!(err.data.unwrap()["code"], "PERMISSION_DENIED");
+    }
+
+    #[tokio::test]
+    async fn test_tools_call_critical_gate_pending_resume_denied_and_freeze() {
+        use tentacle_core::approval::{CriticalPolicy, SecurityRuntime};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tentacle-mcp-sec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let policy = CriticalPolicy::from_json_str(
+            r#"{"critical_tools":[{"tool":"mock","category":"sensitive_external","reason":"unit test"}]}"#,
+        )
+        .unwrap();
+        let runtime = Arc::new(SecurityRuntime::open(&dir, policy, 60_000, 8, 4).unwrap());
+        let server = test_server().with_security_runtime(Some(runtime.clone()));
+        let base_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "mock", "arguments": {"query": "hi"}}
+        });
+
+        // 1) 无批准 -> APPROVAL_PENDING (-32004)，不执行工具（result 为 None）
+        let first = server.handle_message(&base_req.to_string()).await.unwrap().unwrap();
+        assert!(first.result.is_none());
+        let err = first.error.expect("pending must be error");
+        assert_eq!(err.code, -32004, "{}", err.message);
+        let data = err.data.unwrap();
+        assert_eq!(data["code"], "APPROVAL_PENDING");
+        let request_id = data["request_id"].as_str().unwrap().to_string();
+        let handle = data["handle"].as_str().unwrap().to_string();
+
+        // 2) 本机操作者批准后，原调用方通过 _meta.approvalHandle resume 成功一次
+        runtime.approve_by_operator(&request_id, "unit-test-operator").unwrap();
+        let mut resume = base_req.clone();
+        resume["id"] = json!(2);
+        resume["params"]["_meta"] = json!({"approvalHandle": handle});
+        let ok = server.handle_message(&resume.to_string()).await.unwrap().unwrap();
+        assert!(ok.error.is_none(), "approved resume must succeed: {:?}", ok.error);
+        assert!(ok.result.is_some());
+
+        // 3) 重放 -> APPROVAL_DENIED (-32005)
+        let mut replay = base_req.clone();
+        replay["id"] = json!(3);
+        replay["params"]["_meta"] = json!({"approvalHandle": handle});
+        let replay_resp = server.handle_message(&replay.to_string()).await.unwrap().unwrap();
+        assert!(replay_resp.result.is_none());
+        let err = replay_resp.error.expect("replay denied");
+        assert_eq!(err.code, -32005, "{}", err.message);
+        assert_eq!(err.data.unwrap()["code"], "APPROVAL_DENIED");
+
+        // 4) freeze -> EXECUTION_FROZEN (-32006)
+        runtime.set_frozen(true, "unit freeze").unwrap();
+        let mut frozen_req = base_req.clone();
+        frozen_req["id"] = json!(4);
+        let frozen_resp = server.handle_message(&frozen_req.to_string()).await.unwrap().unwrap();
+        let err = frozen_resp.error.expect("frozen denied");
+        assert_eq!(err.code, -32006, "{}", err.message);
+        assert_eq!(err.data.unwrap()["code"], "EXECUTION_FROZEN");
+        runtime.set_frozen(false, "unit unfreeze").unwrap();
+
+        // 5) 操作者拒绝 -> resume 返回 APPROVAL_DENIED (-32005)
+        let mut deny_req = base_req.clone();
+        deny_req["id"] = json!(5);
+        let deny_pending = server.handle_message(&deny_req.to_string()).await.unwrap().unwrap();
+        let err = deny_pending.error.expect("pending");
+        assert_eq!(err.code, -32004);
+        let data = err.data.unwrap();
+        let deny_id = data["request_id"].as_str().unwrap().to_string();
+        let deny_handle = data["handle"].as_str().unwrap().to_string();
+        runtime.deny_by_operator(&deny_id, "unit-test-operator").unwrap();
+        let mut deny_resume = base_req.clone();
+        deny_resume["id"] = json!(6);
+        deny_resume["params"]["_meta"] = json!({"approvalHandle": deny_handle});
+        let denied_resp = server.handle_message(&deny_resume.to_string()).await.unwrap().unwrap();
+        let err = denied_resp.error.expect("operator denied");
+        assert_eq!(err.code, -32005, "{}", err.message);
+        assert_eq!(err.data.unwrap()["code"], "APPROVAL_DENIED");
+
+        // 6) 未配置安全运行时 + manifest Critical -> fail-closed APPROVAL_UNAVAILABLE (-32007)
+        let bare = McpServer::new(ToolRegistry::new());
+        let critical_manifest = Manifest {
+            name: "critical".into(),
+            version: "1.0".into(),
+            description: "critical without runtime".into(),
+            executable: "critical.js".into(),
+            integrity: Integrity::sha256("abc"),
+            security_level: SecurityLevel::Critical,
+            ..Default::default()
+        };
+        bare.register_tool(Arc::new(MockTool { manifest: critical_manifest })).unwrap();
+        let bare_req = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "critical", "arguments": {}}
+        });
+        let bare_resp = bare.handle_message(&bare_req.to_string()).await.unwrap().unwrap();
+        let err = bare_resp.error.expect("critical without runtime fails closed");
+        assert_eq!(err.code, -32007, "{}", err.message);
+        assert_eq!(err.data.unwrap()["code"], "APPROVAL_UNAVAILABLE");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

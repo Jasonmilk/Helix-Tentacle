@@ -20,6 +20,7 @@ use tentacle_core::manifest::{Integrity, Manifest, SecurityLevel};
 use tentacle_core::registry::ToolRegistry;
 use tentacle_core::tool::{ExecutionRequest, ToolOutput};
 use tentacle_tools::{JsTool, PluginLoader, WasmTool};
+use tentacle_core::caller_auth::{sha256_secret_hex, CallerKeyring};
 use tentacle_transport_http::{router, AppState};
 use tentacle_wasm::WasmSandbox;
 use tentacle_js::JsSandbox;
@@ -48,12 +49,34 @@ fn test_manifest(name: &str, executable: &str) -> Manifest {
     }
 }
 
+const TEST_SECRET: &str = "http-integration-secret";
+const AUTH_HEADER: &str = "Bearer alice.http-integration-secret";
+
+fn test_keyring() -> Arc<CallerKeyring> {
+    Arc::new(
+        CallerKeyring::from_json_str(
+            &json!({
+                "service": "tentacle",
+                "keys": [{
+                    "key_id": "alice",
+                    "principal": "alice@example",
+                    "key_sha256": sha256_secret_hex(TEST_SECRET),
+                    "allowed_scopes": ["execute", "manifest:read"]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap(),
+    )
+}
+
 /// 创建 HTTP 请求
 fn post_execute(name: &str, req: &ExecutionRequest) -> Request<Body> {
     Request::builder()
         .method("POST")
         .uri(format!("/v1/tools/{}/execute", name))
         .header("content-type", "application/json")
+        .header("authorization", AUTH_HEADER)
         .body(Body::from(serde_json::to_string(req).unwrap()))
         .unwrap()
 }
@@ -74,7 +97,7 @@ async fn test_http_wasm_tool_execute() {
     let tool = WasmTool::new(manifest, SIMPLE_WAT.as_bytes().to_vec(), sandbox);
 
     // 2. 注册到 AppState
-    let state = AppState::new(ToolRegistry::new());
+    let state = AppState::new(ToolRegistry::new()).with_caller_keys(test_keyring());
     state.register_tool(Arc::new(tool)).unwrap();
 
     // 3. 通过 HTTP 传输层执行
@@ -105,7 +128,7 @@ async fn test_http_js_tool_execute() {
     let tool = JsTool::new(manifest, "1 + 41".to_string(), sandbox);
 
     // 2. 注册到 AppState
-    let state = AppState::new(ToolRegistry::new());
+    let state = AppState::new(ToolRegistry::new()).with_caller_keys(test_keyring());
     state.register_tool(Arc::new(tool)).unwrap();
 
     // 3. 通过 HTTP 传输层执行
@@ -166,7 +189,7 @@ async fn test_http_plugin_loader_end_to_end() {
     assert!(registry.get_tool("greet").is_some());
 
     // 5. 通过 HTTP 传输层执行
-    let state = AppState::new(registry);
+    let state = AppState::new(registry).with_caller_keys(test_keyring());
     let app = router(state);
     let req = ExecutionRequest {
         tool: "greet".into(),
@@ -194,7 +217,7 @@ async fn test_http_execute_stream() {
     let tool = JsTool::new(manifest, "2 * 21".to_string(), sandbox);
 
     // 2. 注册
-    let state = AppState::new(ToolRegistry::new());
+    let state = AppState::new(ToolRegistry::new()).with_caller_keys(test_keyring());
     state.register_tool(Arc::new(tool)).unwrap();
 
     // 3. SSE 流式执行
@@ -212,6 +235,7 @@ async fn test_http_execute_stream() {
                 .method("POST")
                 .uri("/v1/tools/stream_tool/execute_stream")
                 .header("content-type", "application/json")
+                .header("authorization", AUTH_HEADER)
                 .body(Body::from(serde_json::to_string(&req).unwrap()))
                 .unwrap(),
         )
@@ -243,7 +267,7 @@ async fn test_http_identity_labels_not_leaked() {
     let tool = JsTool::new(manifest, "'safe'".to_string(), sandbox);
 
     // 2. 注册
-    let state = AppState::new(ToolRegistry::new());
+    let state = AppState::new(ToolRegistry::new()).with_caller_keys(test_keyring());
     state.register_tool(Arc::new(tool)).unwrap();
 
     // 3. 执行（携带凭证标签）
@@ -273,7 +297,7 @@ async fn test_http_identity_labels_not_leaked() {
 
 #[tokio::test]
 async fn test_http_tool_not_registered() {
-    let state = AppState::new(ToolRegistry::new());
+    let state = AppState::new(ToolRegistry::new()).with_caller_keys(test_keyring());
     let app = router(state);
 
     let req = ExecutionRequest {
@@ -292,7 +316,7 @@ async fn test_http_tool_not_registered() {
 #[tokio::test]
 async fn test_http_manifest_index() {
     // 1. 注册两个工具
-    let state = AppState::new(ToolRegistry::new());
+    let state = AppState::new(ToolRegistry::new()).with_caller_keys(test_keyring());
     let js_sandbox = Arc::new(JsSandbox::default());
     state.register_tool(Arc::new(JsTool::new(
         test_manifest("tool_a", "a.js"),
@@ -308,7 +332,13 @@ async fn test_http_manifest_index() {
     // 2. 获取说明书索引
     let app = router(state);
     let resp = app
-        .oneshot(Request::builder().uri("/v1/manifest").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/v1/manifest")
+                .header("authorization", AUTH_HEADER)
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 

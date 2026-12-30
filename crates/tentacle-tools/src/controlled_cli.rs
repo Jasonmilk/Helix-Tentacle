@@ -1106,6 +1106,25 @@ impl Tool for ControlledCliTool {
         let started = Instant::now();
         // 显式复用一个权限门：trust-layer 放行回执明确 permissions_enforced=false / 非沙箱。
         let receipt = PermissionGate::authorize(&self.manifest, self.execution_surface())?;
+        // SD-05：freeze 与 Critical 批准门覆盖受控 CLI；批准前不解析/不启动进程。
+        if let Err(e) = tentacle_core::security::guard_direct_execution(&self.manifest, &req) {
+            let command = req
+                .params
+                .get("command")
+                .and_then(Value::as_str)
+                .map(sanitize_label)
+                .unwrap_or_else(|| "<invalid>".to_string());
+            self.audit(
+                "deny",
+                &command,
+                None,
+                None,
+                started,
+                Some(&e.to_string()),
+                &receipt,
+            );
+            return Err(e);
+        }
         self.execute_inner(&req, started, &receipt)
     }
 }

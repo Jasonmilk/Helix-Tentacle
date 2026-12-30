@@ -7,7 +7,7 @@ use tentacle_core::error::ToolError;
 use tentacle_core::manifest::Manifest;
 use tentacle_core::permission::{ExecutionSurface, PermissionGate, UnifiedRuntimeKind};
 use tentacle_core::tool::{ExecutionRequest, Tool, ToolOutput};
-use tentacle_wasm::{WasmError, WasmSandbox, WasmOutput};
+use tentacle_wasm::{WasmError, WasmOutput, WasmSandbox};
 
 /// WASM 工具执行器
 ///
@@ -69,6 +69,7 @@ impl Tool for WasmTool {
 
     fn execute(&self, _req: ExecutionRequest) -> Result<ToolOutput, ToolError> {
         PermissionGate::authorize(&self.manifest, self.execution_surface())?;
+        tentacle_core::security::guard_direct_execution(&self.manifest, &_req)?;
         eprintln!(
             "[runtime] execute tool={} route=unified-runtime runtime=wasm",
             self.manifest.name

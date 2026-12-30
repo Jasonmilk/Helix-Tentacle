@@ -1,5 +1,6 @@
 //! 错误类型
 
+use crate::approval::ApprovalChallenge;
 use std::fmt;
 
 /// 工具执行错误
@@ -13,6 +14,16 @@ pub enum ToolError {
     StreamNotSupported,
     ConsensusDenied(String),
     InvalidParams(String),
+    /// Critical 工具尚未获得本机操作者批准：返回机器可读 pending 句柄，不执行、不挂连接。
+    ApprovalPending(ApprovalChallenge),
+    /// 批准被拒绝/过期/重放/参数或调用方不匹配/伪造句柄等（具名原因）。
+    ApprovalDenied(String),
+    /// 没有持久审批机制、审批运行时不可用或队列写失败（fail-closed）。
+    ApprovalUnavailable(String),
+    /// 操作者已设置持久 freeze：拒绝所有新工具执行（含 trust-layer/CLI）。
+    ExecutionFrozen(String),
+    /// 安全状态（freeze/审批账本）损坏或不可读：fail-closed。
+    SecurityStateUnavailable(String),
 }
 
 impl fmt::Display for ToolError {
@@ -26,6 +37,13 @@ impl fmt::Display for ToolError {
             ToolError::StreamNotSupported => write!(f, "stream not supported"),
             ToolError::ConsensusDenied(m) => write!(f, "consensus denied: {}", m),
             ToolError::InvalidParams(m) => write!(f, "invalid params: {}", m),
+            ToolError::ApprovalPending(ch) => {
+                write!(f, "approval pending: request_id={} expires_at_ms={}", ch.request_id, ch.expires_at_ms)
+            }
+            ToolError::ApprovalDenied(m) => write!(f, "approval denied: {}", m),
+            ToolError::ApprovalUnavailable(m) => write!(f, "approval unavailable: {}", m),
+            ToolError::ExecutionFrozen(m) => write!(f, "execution frozen: {}", m),
+            ToolError::SecurityStateUnavailable(m) => write!(f, "security state unavailable: {}", m),
         }
     }
 }

@@ -53,6 +53,21 @@ fn tentacle_bin() -> &'static str {
     env!("CARGO_BIN_EXE_tentacle")
 }
 
+fn write_test_caller_keys(dir: &Path) -> String {
+    let path = dir.join("caller-keys.json");
+    let body = serde_json::json!({
+        "service": "tentacle",
+        "keys": [{
+            "key_id": "alice",
+            "principal": "alice@example",
+            "key_sha256": tentacle_core::caller_auth::sha256_secret_hex("unit-secret"),
+            "allowed_scopes": ["execute", "manifest:read"]
+        }]
+    });
+    fs::write(&path, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+    path.to_string_lossy().to_string()
+}
+
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -203,7 +218,7 @@ fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16
     stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
     let body = body.unwrap_or("");
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer alice.unit-secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );
@@ -418,6 +433,8 @@ fn http_unary_and_stream_are_named_consistent_and_recover() {
     let port = free_port();
     let port_str = port.to_string();
     let plugins_str = dir.to_string_lossy().to_string();
+    let keys_dir = unique_temp_dir("http-keys");
+    let keys_path = write_test_caller_keys(&keys_dir);
     let mut svc = ServiceChild::spawn(
         &[
             "--transport",
@@ -426,6 +443,8 @@ fn http_unary_and_stream_are_named_consistent_and_recover() {
             &port_str,
             "--plugins-dir",
             &plugins_str,
+            "--caller-keys",
+            &keys_path,
         ],
         "http",
     );

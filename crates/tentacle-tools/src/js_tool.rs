@@ -67,6 +67,7 @@ impl Tool for JsTool {
 
     fn execute(&self, _req: ExecutionRequest) -> Result<ToolOutput, ToolError> {
         PermissionGate::authorize(&self.manifest, self.execution_surface())?;
+        tentacle_core::security::guard_direct_execution(&self.manifest, &_req)?;
         let timeout_ms = self.manifest.timeout_ms as u64;
         let output = self
             .sandbox

@@ -63,13 +63,9 @@ pub trait ConsensusHook: Send + Sync {
     ) -> Result<Approval, ConsensusError>;
 }
 
-pub struct NoopConsensus;
-impl ConsensusHook for NoopConsensus {
-    fn mode(&self) -> ConsensusMode { ConsensusMode::Standalone }
-    fn request_approval(&self, _tool: &str, _params: &serde_json::Value) -> Result<Approval, ConsensusError> {
-        Ok(Approval::approve("noop"))
-    }
-}
+// SD-05：生产 `NoopConsensus` 自动批准路径已彻底移除。
+// `ConsensusHook` 仅保留为历史接口类型；Critical 批准一律走 `approval::SecurityRuntime`
+// 的持久化人工审批门，不存在任何生产自动同意实现。
 
 #[cfg(test)]
 mod tests {
@@ -84,11 +80,5 @@ mod tests {
     fn approval_approve_and_deny() {
         assert!(Approval::approve("u").approved);
         assert!(!Approval::deny("u", "r").approved);
-    }
-
-    #[test]
-    fn noop_always_approves() {
-        let hook = NoopConsensus;
-        assert!(hook.request_approval("t", &serde_json::json!({})).unwrap().approved);
     }
 }

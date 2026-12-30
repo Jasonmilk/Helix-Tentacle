@@ -15,6 +15,21 @@ fn tentacle_bin() -> &'static str {
     env!("CARGO_BIN_EXE_tentacle")
 }
 
+fn write_test_caller_keys(dir: &Path) -> String {
+    let path = dir.join("caller-keys.json");
+    let body = serde_json::json!({
+        "service": "tentacle",
+        "keys": [{
+            "key_id": "alice",
+            "principal": "alice@example",
+            "key_sha256": tentacle_core::caller_auth::sha256_secret_hex("unit-secret"),
+            "allowed_scopes": ["execute", "manifest:read"]
+        }]
+    });
+    fs::write(&path, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+    path.to_string_lossy().to_string()
+}
+
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -165,7 +180,7 @@ fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16
     stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
     let body = body.unwrap_or("");
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer alice.unit-secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );
@@ -250,6 +265,8 @@ fn http_permission_gate_covers_execute_and_execute_stream() {
     let port = free_port();
     let port_s = port.to_string();
     let dir_s = dir.to_string_lossy().to_string();
+    let keys_dir = unique_temp_dir("http-keys");
+    let keys_path = write_test_caller_keys(&keys_dir);
     let mut svc = ServiceChild::spawn(
         &[
             "--transport",
@@ -258,6 +275,8 @@ fn http_permission_gate_covers_execute_and_execute_stream() {
             &port_s,
             "--plugins-dir",
             &dir_s,
+            "--caller-keys",
+            &keys_path,
         ],
         "http",
     );
@@ -349,6 +368,8 @@ async fn grpc_permission_gate_covers_unary_and_stream() {
     let port = free_port();
     let port_s = port.to_string();
     let dir_s = dir.to_string_lossy().to_string();
+    let keys_dir = unique_temp_dir("grpc-keys");
+    let keys_path = write_test_caller_keys(&keys_dir);
     let mut svc = ServiceChild::spawn(
         &[
             "--transport",
@@ -357,10 +378,19 @@ async fn grpc_permission_gate_covers_unary_and_stream() {
             &port_s,
             "--plugins-dir",
             &dir_s,
+            "--caller-keys",
+            &keys_path,
         ],
         "grpc",
     );
     wait_tcp(port);
+
+    fn authed_grpc<T>(message: T) -> tonic::Request<T> {
+        let mut req = tonic::Request::new(message);
+        req.metadata_mut()
+            .insert("authorization", "Bearer alice.unit-secret".parse().unwrap());
+        req
+    }
 
     let endpoint = format!("http://127.0.0.1:{port}");
     let mut client = None;
@@ -376,7 +406,7 @@ async fn grpc_permission_gate_covers_unary_and_stream() {
     let mut client = client.expect("connect grpc client");
 
     let manifests = client
-        .list_manifests(ListManifestsRequest {})
+        .list_manifests(authed_grpc(ListManifestsRequest {}))
         .await
         .expect("list manifests")
         .into_inner()
@@ -390,11 +420,11 @@ async fn grpc_permission_gate_covers_unary_and_stream() {
 
     // 允许路径（unary）
     let allowed = client
-        .execute_tool(ExecuteToolRequest {
+        .execute_tool(authed_grpc(ExecuteToolRequest {
             tool: "pure_js".into(),
             params: r#"{"a":41}"#.into(),
             ..Default::default()
-        })
+        }))
         .await
         .expect("execute pure_js")
         .into_inner();
@@ -404,11 +434,11 @@ async fn grpc_permission_gate_covers_unary_and_stream() {
 
     // 拒绝路径（unary）
     let denied = client
-        .execute_tool(ExecuteToolRequest {
+        .execute_tool(authed_grpc(ExecuteToolRequest {
             tool: "net_js".into(),
             params: "{}".into(),
             ..Default::default()
-        })
+        }))
         .await
         .expect_err("gRPC net_js 应 PermissionDenied");
     assert_eq!(denied.code(), tonic::Code::PermissionDenied);
@@ -425,22 +455,22 @@ async fn grpc_permission_gate_covers_unary_and_stream() {
 
     // 拒绝路径（stream）
     let denied_stream = client
-        .execute_tool_stream(ExecuteToolRequest {
+        .execute_tool_stream(authed_grpc(ExecuteToolRequest {
             tool: "net_js".into(),
             params: "{}".into(),
             ..Default::default()
-        })
+        }))
         .await
         .expect_err("gRPC stream net_js 应 PermissionDenied");
     assert_eq!(denied_stream.code(), tonic::Code::PermissionDenied);
 
     // 允许路径（stream）
     let mut stream = client
-        .execute_tool_stream(ExecuteToolRequest {
+        .execute_tool_stream(authed_grpc(ExecuteToolRequest {
             tool: "pure_js".into(),
             params: r#"{"a":41}"#.into(),
             ..Default::default()
-        })
+        }))
         .await
         .expect("stream pure_js")
         .into_inner();

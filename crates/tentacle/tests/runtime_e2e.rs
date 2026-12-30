@@ -47,6 +47,21 @@ fn run_stdio(plugins_dir: &Path, extra_args: &[&str], inputs: &[&str]) -> (i32, 
     (output.status.code().unwrap_or(-1), lines, stderr)
 }
 
+fn write_test_caller_keys(dir: &Path) -> String {
+    let path = dir.join("caller-keys.json");
+    let body = serde_json::json!({
+        "service": "tentacle",
+        "keys": [{
+            "key_id": "alice",
+            "principal": "alice@example",
+            "key_sha256": tentacle_core::caller_auth::sha256_secret_hex("unit-secret"),
+            "allowed_scopes": ["execute", "manifest:read"]
+        }]
+    });
+    fs::write(&path, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+    path.to_string_lossy().to_string()
+}
+
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -147,7 +162,7 @@ fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16
     stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
     let body = body.unwrap_or("");
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer alice.unit-secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );
@@ -234,6 +249,8 @@ fn http_calc_uses_unified_js_runtime_and_index_keeps_all_manifests() {
     let dir = fixtures_dir();
     let port_s = port.to_string();
     let dir_s = dir.to_string_lossy().to_string();
+    let keys_dir = unique_temp_dir("http-keys");
+    let keys_path = write_test_caller_keys(&keys_dir);
     let mut svc = ServiceChild::spawn(
         &[
             "--transport",
@@ -242,6 +259,8 @@ fn http_calc_uses_unified_js_runtime_and_index_keeps_all_manifests() {
             &port_s,
             "--plugins-dir",
             &dir_s,
+            "--caller-keys",
+            &keys_path,
         ],
         "http",
     );
@@ -300,6 +319,8 @@ async fn grpc_calc_uses_unified_js_runtime_and_manifest_index_is_preserved() {
     let dir = fixtures_dir();
     let port_s = port.to_string();
     let dir_s = dir.to_string_lossy().to_string();
+    let keys_dir = unique_temp_dir("grpc-keys");
+    let keys_path = write_test_caller_keys(&keys_dir);
     let mut svc = ServiceChild::spawn(
         &[
             "--transport",
@@ -308,6 +329,8 @@ async fn grpc_calc_uses_unified_js_runtime_and_manifest_index_is_preserved() {
             &port_s,
             "--plugins-dir",
             &dir_s,
+            "--caller-keys",
+            &keys_path,
         ],
         "grpc",
     );
@@ -326,8 +349,12 @@ async fn grpc_calc_uses_unified_js_runtime_and_manifest_index_is_preserved() {
     }
     let mut client = client.expect("connect grpc client");
 
+    let mut list_req = tonic::Request::new(ListManifestsRequest {});
+    list_req
+        .metadata_mut()
+        .insert("authorization", "Bearer alice.unit-secret".parse().unwrap());
     let manifests = client
-        .list_manifests(ListManifestsRequest {})
+        .list_manifests(list_req)
         .await
         .expect("list manifests")
         .into_inner()
@@ -336,12 +363,16 @@ async fn grpc_calc_uses_unified_js_runtime_and_manifest_index_is_preserved() {
     assert!(names.contains(&"calc".to_string()), "gRPC 索引保留 calc: {names:?}");
     assert!(names.contains(&"weather".to_string()), "gRPC 索引保留 weather: {names:?}");
 
+    let mut exec_req = tonic::Request::new(ExecuteToolRequest {
+        tool: "calc".to_string(),
+        params: r#"{"expression":"8**15"}"#.to_string(),
+        ..Default::default()
+    });
+    exec_req
+        .metadata_mut()
+        .insert("authorization", "Bearer alice.unit-secret".parse().unwrap());
     let resp = client
-        .execute_tool(ExecuteToolRequest {
-            tool: "calc".to_string(),
-            params: r#"{"expression":"8**15"}"#.to_string(),
-            ..Default::default()
-        })
+        .execute_tool(exec_req)
         .await
         .expect("execute calc")
         .into_inner();
@@ -350,13 +381,15 @@ async fn grpc_calc_uses_unified_js_runtime_and_manifest_index_is_preserved() {
     assert_eq!(data["ok"], true, "{data}");
     assert_eq!(data["result"], "35184372088832", "{data}");
 
-    let rejected = client
-        .execute_tool(ExecuteToolRequest {
-            tool: "weather".to_string(),
-            params: r#"{"city":"Guangzhou"}"#.to_string(),
-            ..Default::default()
-        })
-        .await;
+    let mut weather_req = tonic::Request::new(ExecuteToolRequest {
+        tool: "weather".to_string(),
+        params: r#"{"city":"Guangzhou"}"#.to_string(),
+        ..Default::default()
+    });
+    weather_req
+        .metadata_mut()
+        .insert("authorization", "Bearer alice.unit-secret".parse().unwrap());
+    let rejected = client.execute_tool(weather_req).await;
     let status = rejected.expect_err("gRPC weather 应具名失败");
     let msg = status.message();
     assert!(msg.contains("runtime_rejected"), "gRPC 拒绝需具名: {msg}");

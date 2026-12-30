@@ -10,12 +10,16 @@
 
 use clap::Parser;
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 use std::sync::Arc;
 use tentacle_core::{
-    consensus::{ConsensusHook, NoopConsensus},
-    permission::execute_authorized,
+    approval::{CallerIdentity, CriticalPolicy, SecurityRuntime},
+    caller_auth::CallerKeyring,
+    execute_authorized_with_context,
+    operator_bridge::OperatorBridge,
     redact::Redactor,
     registry::ToolRegistry,
+    security::install_global_runtime,
     tool::{ExecutionRequest, ToolOutput},
     ToolError,
 };
@@ -46,9 +50,33 @@ struct Args {
     #[arg(long)]
     plugins_dir: Option<String>,
 
-    /// 共识模式：noop 或 interactive（默认 noop）
-    #[arg(long, default_value = "noop")]
-    consensus: String,
+    /// 已移除：历史 --consensus noop/interactive 自动同意路径（显式传入即报错退出）
+    #[arg(long, value_name = "MODE")]
+    consensus: Option<String>,
+
+    /// 持久安全状态目录（freeze/审批账本/操作者 socket）；未配置时 Critical fail-closed
+    #[arg(long = "security-state-dir", value_name = "DIR")]
+    security_state_dir: Option<String>,
+
+    /// 操作者本地静态 Critical 策略 JSON（只可升级 manifest Critical；需配合 --security-state-dir）
+    #[arg(long = "critical-policy", value_name = "PATH")]
+    critical_policy: Option<String>,
+
+    /// 每调用方密钥表 JSON（HTTP/gRPC 必需；空表 fail-closed 503/Unavailable）
+    #[arg(long = "caller-keys", value_name = "PATH")]
+    caller_keys: Option<String>,
+
+    /// Critical 待批请求 TTL（毫秒，默认 120000）
+    #[arg(long = "approval-ttl-ms", default_value_t = 120_000)]
+    approval_ttl_ms: u64,
+
+    /// Critical 待批队列全局上限（默认 32）
+    #[arg(long = "approval-max-pending", default_value_t = 32)]
+    approval_max_pending: usize,
+
+    /// 同一调用方待批上限（默认 4）
+    #[arg(long = "approval-max-per-caller", default_value_t = 4)]
+    approval_max_per_caller: usize,
 
     /// 显式信任层：允许指定工具走旧外部进程路径（可重复，默认无成员）
     ///
@@ -75,6 +103,14 @@ async fn main() {
         .init();
 
     let args = Args::parse();
+
+    if let Some(mode) = args.consensus.as_deref() {
+        error!(
+            "--consensus {} 已移除：生产自动批准/Noop 路径不存在；Critical 审批只能由本机操作者终端（tentacle-operator）处理",
+            mode
+        );
+        std::process::exit(1);
+    }
 
     info!("Helix-Tentacle v{} 启动", env!("CARGO_PKG_VERSION"));
     info!("传输模式: {}", args.transport);
@@ -103,7 +139,7 @@ async fn main() {
             .iter()
             .map(|name| TrustedProcessEntry {
                 tool: name.clone(),
-                reason: "operator --trust-layer opt-in（旧外部进程；无权限/沙箱强制，SD-03/SD-05 OPEN）".to_string(),
+                reason: "operator --trust-layer opt-in（旧外部进程；不强制 permissions、非沙箱；freeze 与 Critical 批准门仍生效）".to_string(),
             })
             .collect();
         let mut loader = RuntimeLoader::new(dir)
@@ -179,11 +215,116 @@ async fn main() {
 
     info!("已注册工具数: {}", registry.len());
 
+    // SD-05：调用方密钥表（HTTP/gRPC 入口认证；空表 fail-closed）。
+    let caller_keyring = match args.caller_keys.as_deref() {
+        Some(path) => match CallerKeyring::from_file(Path::new(path)) {
+            Ok(ring) => {
+                info!("caller-keys 已加载: key_count={} path={}", ring.len(), path);
+                Arc::new(ring)
+            }
+            Err(e) => {
+                error!("caller-keys 加载失败: {}（不启动服务，不回落匿名）", e);
+                std::process::exit(1);
+            }
+        },
+        None => {
+            if matches!(args.transport.as_str(), "http" | "grpc") {
+                warn!("未提供 --caller-keys：网络入口密钥表为空，所有 HTTP/gRPC 请求将 fail-closed");
+            }
+            Arc::new(CallerKeyring::empty())
+        }
+    };
+
+    // SD-05：操作者静态 Critical 策略（只可升级，不可降级 manifest Critical）。
+    let critical_policy = match args.critical_policy.as_deref() {
+        Some(path) => match CriticalPolicy::from_file(Path::new(path)) {
+            Ok(policy) => {
+                info!(
+                    "critical-policy 已加载: tool_count={} path={}",
+                    policy.len(),
+                    path
+                );
+                policy
+            }
+            Err(e) => {
+                error!("critical-policy 加载失败: {}（不启动服务，不回落空策略以外行为）", e);
+                std::process::exit(1);
+            }
+        },
+        None => CriticalPolicy::empty(),
+    };
+
+    // SD-05：持久安全运行时 + 本机操作者终端桥。
+    let mut operator_bridge: Option<OperatorBridge> = None;
+    let security_runtime: Option<Arc<SecurityRuntime>> = match args.security_state_dir.as_deref() {
+        Some(dir) => {
+            let runtime = match SecurityRuntime::open(
+                dir,
+                critical_policy,
+                args.approval_ttl_ms,
+                args.approval_max_pending,
+                args.approval_max_per_caller,
+            ) {
+                Ok(rt) => Arc::new(rt),
+                Err(e) => {
+                    error!("security-state 初始化失败: {}（不启动服务）", e);
+                    std::process::exit(1);
+                }
+            };
+            match OperatorBridge::start(runtime.clone()) {
+                Ok(bridge) => {
+                    info!(
+                        "operator-bridge 已启动 socket={}（唯一 Critical 批准/freeze 入口；本机 TTY）",
+                        bridge.socket_path().display()
+                    );
+                    operator_bridge = Some(bridge);
+                }
+                Err(e) => {
+                    error!("operator-bridge 启动失败: {}（不启动服务，不开放无审批执行）", e);
+                    std::process::exit(1);
+                }
+            }
+            if let Err(e) = install_global_runtime(runtime.clone()) {
+                error!("全局安全运行时安装失败: {}", e);
+                std::process::exit(1);
+            }
+            let snapshot = runtime.operator_snapshot();
+            match &snapshot.frozen {
+                Ok(frozen) => info!(
+                    "security-runtime 就绪 state_dir={} critical_policy_count={} approval_ttl_ms={} max_pending={} max_per_caller={} frozen={} pending={}",
+                    runtime.state_dir().display(),
+                    runtime.policy().len(),
+                    args.approval_ttl_ms,
+                    args.approval_max_pending,
+                    args.approval_max_per_caller,
+                    frozen,
+                    snapshot.pending.len()
+                ),
+                Err(reason) => warn!(
+                    "security-runtime freeze 状态不可用（fail-closed）: {}",
+                    reason
+                ),
+            }
+            Some(runtime)
+        }
+        None => {
+            if args.critical_policy.is_some() {
+                error!("--critical-policy 需要同时提供 --security-state-dir（Critical 审批必须持久化）");
+                std::process::exit(1);
+            }
+            info!("未配置 --security-state-dir：Critical 工具 fail-closed（approval unavailable）；无 freeze/审批状态");
+            None
+        }
+    };
+
+    // 保持 operator_bridge 存活直到服务退出。
+    let _operator_bridge = operator_bridge;
+
     // 根据传输模式启动
     match args.transport.as_str() {
-        "stdio" => run_stdio(registry),
-        "http" => run_http(registry, args.port).await,
-        "grpc" => run_grpc(registry, args.grpc_port).await,
+        "stdio" => run_stdio(registry, security_runtime),
+        "http" => run_http(registry, args.port, security_runtime, caller_keyring).await,
+        "grpc" => run_grpc(registry, args.grpc_port, security_runtime, caller_keyring).await,
         other => {
             error!("不支持的传输模式: {}（请使用 stdio、http 或 grpc）", other);
             std::process::exit(1);
@@ -192,10 +333,17 @@ async fn main() {
 }
 
 /// gRPC 模式：启动 tonic gRPC 服务器（tentacle.v1 协议，对接 Anaphase-Helix）
-async fn run_grpc(registry: ToolRegistry, port: u16) {
+async fn run_grpc(
+    registry: ToolRegistry,
+    port: u16,
+    security: Option<Arc<SecurityRuntime>>,
+    caller_keys: Arc<CallerKeyring>,
+) {
     use tentacle_transport_grpc::{GrpcState, TentacleGrpcService};
 
-    let state = GrpcState::new(registry);
+    let state = GrpcState::new(registry)
+        .with_security_runtime(security)
+        .with_caller_keys(caller_keys);
     let service = TentacleGrpcService::new(state).into_server();
 
     let addr = format!("0.0.0.0:{}", port);
@@ -229,15 +377,13 @@ async fn run_grpc(registry: ToolRegistry, port: u16) {
 /// 1. 单行模式：每行一个 JSON 请求（适合管道和脚本）
 /// 2. 批量模式：一次性输入多个 JSON 请求（用换行分隔）
 ///
-/// 示例：
-/// ```bash
-/// echo '{"tool":"mock","params":{"input":"test"}}' | tentacle
-/// ```
-fn run_stdio(registry: ToolRegistry) {
+/// SD-05：stdio 是本机父进程启动通道（本地父子信任边界）；Critical 工具同样经过
+/// 持久化人类批准门，批准前返回机器可读 pending 句柄，resume 时在请求顶层回传
+/// `approval_handle`。
+fn run_stdio(registry: ToolRegistry, security: Option<Arc<SecurityRuntime>>) {
     info!("STDIO 模式启动（每行一个 JSON 请求，Ctrl+D 结束）");
 
     let redactor = Arc::new(Redactor::default());
-    let consensus = Arc::new(NoopConsensus);
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
@@ -256,8 +402,31 @@ fn run_stdio(registry: ToolRegistry) {
             continue;
         }
 
-        // 解析请求
-        let req: ExecutionRequest = match serde_json::from_str(trimmed) {
+        // 解析请求（先取可选顶层 approval_handle，再反序列化 ExecutionRequest）
+        let value: serde_json::Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_output = ToolOutput::failure(format!("JSON 解析失败(行{}): {}", line_num + 1, e));
+                writeln!(stdout, "{}", serde_json::to_string(&err_output).unwrap()).ok();
+                continue;
+            }
+        };
+        let approval_handle = match value.get("approval_handle") {
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(serde_json::Value::Null) | None => None,
+            Some(_) => {
+                write_json_line(
+                    &mut stdout,
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "invalid approval_handle: 必须是字符串",
+                        "code": "INVALID_APPROVAL_HANDLE"
+                    }),
+                );
+                continue;
+            }
+        };
+        let req: ExecutionRequest = match serde_json::from_value(value) {
             Ok(r) => r,
             Err(e) => {
                 let err_output = ToolOutput::failure(format!("JSON 解析失败(行{}): {}", line_num + 1, e));
@@ -276,26 +445,14 @@ fn run_stdio(registry: ToolRegistry) {
             }
         };
 
-        // Critical 级工具需共识审批（四修正4）
-        let manifest = tool.manifest().clone();
-        if matches!(manifest.security_level, tentacle_core::manifest::SecurityLevel::Critical) {
-            match consensus.request_approval(&req.tool, &req.params) {
-                Ok(approval) if !approval.approved => {
-                    let err_output = ToolOutput::failure(format!("共识被拒绝: {}", approval.reason.unwrap_or_default()));
-                    writeln!(stdout, "{}", serde_json::to_string(&err_output).unwrap()).ok();
-                    continue;
-                }
-                Err(e) => {
-                    let err_output = ToolOutput::failure(format!("共识不可用: {}", e));
-                    writeln!(stdout, "{}", serde_json::to_string(&err_output).unwrap()).ok();
-                    continue;
-                }
-                _ => {}
-            }
-        }
-
-        // 执行工具（统一先过权限门）
-        match execute_authorized(tool.as_ref(), req) {
+        // 执行工具（freeze → 权限门 → Critical 批准门统一在核心入口内）
+        match execute_authorized_with_context(
+            tool.as_ref(),
+            req,
+            security.clone(),
+            CallerIdentity::stdio(),
+            approval_handle,
+        ) {
             Ok(mut output) => {
                 // 脱敏输出（默认开启不可绕过）
                 if let Some(ref mut data) = output.data {
@@ -303,14 +460,9 @@ fn run_stdio(registry: ToolRegistry) {
                 }
                 writeln!(stdout, "{}", serde_json::to_string(&output).unwrap()).ok();
             }
-            Err(ToolError::PermissionDenied(detail)) => {
-                // 权限拒绝：保留可识别的 permission denied 前缀，不压成普通执行失败。
-                let err_output = ToolOutput::failure(format!("permission denied: {}", detail));
-                writeln!(stdout, "{}", serde_json::to_string(&err_output).unwrap()).ok();
-            }
             Err(e) => {
-                let err_output = ToolOutput::failure(format!("执行失败: {}", e));
-                writeln!(stdout, "{}", serde_json::to_string(&err_output).unwrap()).ok();
+                let value = stdio_error_json(e);
+                write_json_line(&mut stdout, value);
             }
         }
 
@@ -321,11 +473,77 @@ fn run_stdio(registry: ToolRegistry) {
     info!("STDIO 模式结束");
 }
 
+fn write_json_line(stdout: &mut io::Stdout, value: serde_json::Value) {
+    writeln!(stdout, "{}", serde_json::to_string(&value).unwrap()).ok();
+    stdout.flush().ok();
+}
+
+fn stdio_error_json(e: ToolError) -> serde_json::Value {
+    match e {
+        ToolError::PermissionDenied(detail) => serde_json::json!({
+            "ok": false,
+            "data": null,
+            "error": format!("permission denied: {}", detail),
+            "stop_reason": null,
+            "duration_ms": null
+        }),
+        ToolError::ApprovalPending(challenge) => serde_json::json!({
+            "ok": false,
+            "error": "approval pending",
+            "code": "APPROVAL_PENDING",
+            "request_id": challenge.request_id,
+            "handle": challenge.handle,
+            "expires_at_ms": challenge.expires_at_ms,
+            "action_fingerprint": challenge.action_fingerprint,
+            "tool": challenge.tool,
+            "critical_reason": challenge.critical_reason
+        }),
+        ToolError::ApprovalDenied(detail) => serde_json::json!({
+            "ok": false,
+            "error": format!("approval denied: {}", detail),
+            "code": "APPROVAL_DENIED",
+            "detail": detail
+        }),
+        ToolError::ExecutionFrozen(detail) => serde_json::json!({
+            "ok": false,
+            "error": format!("execution frozen: {}", detail),
+            "code": "EXECUTION_FROZEN",
+            "detail": detail
+        }),
+        ToolError::ApprovalUnavailable(detail) => serde_json::json!({
+            "ok": false,
+            "error": format!("approval unavailable: {}", detail),
+            "code": "APPROVAL_UNAVAILABLE",
+            "detail": detail
+        }),
+        ToolError::SecurityStateUnavailable(detail) => serde_json::json!({
+            "ok": false,
+            "error": format!("security state unavailable: {}", detail),
+            "code": "SECURITY_STATE_UNAVAILABLE",
+            "detail": detail
+        }),
+        other => serde_json::json!({
+            "ok": false,
+            "data": null,
+            "error": format!("执行失败: {}", other),
+            "stop_reason": null,
+            "duration_ms": null
+        }),
+    }
+}
+
 /// HTTP 模式：启动 axum RESTful 服务器
-async fn run_http(registry: ToolRegistry, port: u16) {
+async fn run_http(
+    registry: ToolRegistry,
+    port: u16,
+    security: Option<Arc<SecurityRuntime>>,
+    caller_keys: Arc<CallerKeyring>,
+) {
     // 插件扫描与统一 runtime 加载已在 main 启动阶段完成；这里不再二次扫描，
     // 三种传输共享同一个已加载的 ToolRegistry。
-    let state = AppState::new(registry);
+    let state = AppState::new(registry)
+        .with_security_runtime(security)
+        .with_caller_keys(caller_keys);
     let app = router(state);
     let addr = format!("0.0.0.0:{}", port);
     info!("HTTP 服务器监听: http://{}", addr);

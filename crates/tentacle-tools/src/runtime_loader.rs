@@ -8,13 +8,15 @@
 //! 3. 显式信任层：仅静态分类为 legacy Node/外部可执行体、且名字由操作者通过
 //!    `--trust-layer <TOOL>` 显式列出（`TrustedProcessEntry`）时才注册 `TrustedProcessTool`。
 //!    信任层在加载决策前静态判定，不是 loader 失败后的 fallback；信任层不做权限强制
-//!    （SD-03/SD-05 仍 OPEN），只把“走旧外部进程”变成可见、可审计、默认关闭的选择。
+//!    （SD-03 未全部关闭；SD-05 的 freeze/Critical 批准门仍覆盖它），只把“走旧外部进程”
+//!    变成可见、可审计、默认关闭的选择。
 //! 4. 单一权限门（Security-1）：统一 runtime 在加载与执行前调用
 //!    `tentacle_core::permission::PermissionGate`；非法/不支持的权限声明或未强制能力具名拒绝，
 //!    注册 `PermissionDeniedTool` 保留索引但不可执行。trust-layer 回执显式为
 //!    `permissions_enforced=false`（非沙箱、不强制 permissions）。
 //!
-//! 注意：完整 network allowlist / 资源配额硬接线归 Security-2；Critical 共识/调用方认证归 SD-05。
+//! 注意：完整 network allowlist / 资源配额硬接线归 Security-2；Critical 带外批准、调用方认证与
+//! 持久 freeze 已由 SD-05（ADR-0007 Active）交付，执行路径统一在 `tentacle-core::security` 门内。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -400,6 +402,7 @@ impl Tool for RuntimeJsTool {
 
     fn execute(&self, req: ExecutionRequest) -> Result<ToolOutput, ToolError> {
         PermissionGate::authorize(&self.manifest, self.execution_surface())?;
+        tentacle_core::security::guard_direct_execution(&self.manifest, &req)?;
         eprintln!(
             "[runtime] execute tool={} route=unified-runtime runtime=js-sandbox",
             self.manifest.name
@@ -511,6 +514,8 @@ impl Tool for TrustedProcessTool {
 
         // 显式信任层：权限门放行但回执明确 permissions_enforced=false；不伪装成沙箱/权限强制。
         let receipt = PermissionGate::authorize(&self.manifest, ExecutionSurface::TrustLayer)?;
+        // SD-05：freeze 与 Critical 批准门同样覆盖 trust-layer（批准前不启动进程）。
+        tentacle_core::security::guard_direct_execution(&self.manifest, &req)?;
         eprintln!(
             "[trust-layer] execute tool={} route=trust-layer permission_enforced={} non_sandbox=true reason={} executable={}",
             self.manifest.name,

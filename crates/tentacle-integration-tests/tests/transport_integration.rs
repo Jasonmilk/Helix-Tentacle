@@ -65,11 +65,32 @@ fn test_registry() -> ToolRegistry {
     registry
 }
 
+const TEST_SECRET: &str = "integration-secret";
+const AUTH_HEADER: &str = "Bearer alice.integration-secret";
+
+fn test_keyring() -> Arc<tentacle_core::caller_auth::CallerKeyring> {
+    Arc::new(
+        tentacle_core::caller_auth::CallerKeyring::from_json_str(
+            &json!({
+                "service": "tentacle",
+                "keys": [{
+                    "key_id": "alice",
+                    "principal": "alice@example",
+                    "key_sha256": tentacle_core::caller_auth::sha256_secret_hex(TEST_SECRET),
+                    "allowed_scopes": ["execute", "manifest:read"]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap(),
+    )
+}
+
 // === HTTP 传输层测试 ===
 
 #[tokio::test]
 async fn test_http_manifest_index() {
-    let state = tentacle_transport_http::AppState::new(test_registry());
+    let state = tentacle_transport_http::AppState::new(test_registry()).with_caller_keys(test_keyring());
     let app = tentacle_transport_http::router(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -81,6 +102,7 @@ async fn test_http_manifest_index() {
     let client = reqwest::Client::new();
     let response = client
         .get(format!("http://{}/v1/manifest", addr))
+        .header("authorization", AUTH_HEADER)
         .send()
         .await
         .unwrap();
@@ -95,7 +117,7 @@ async fn test_http_manifest_index() {
 
 #[tokio::test]
 async fn test_http_execute_tool() {
-    let state = tentacle_transport_http::AppState::new(test_registry());
+    let state = tentacle_transport_http::AppState::new(test_registry()).with_caller_keys(test_keyring());
     let app = tentacle_transport_http::router(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -107,6 +129,7 @@ async fn test_http_execute_tool() {
     let client = reqwest::Client::new();
     let response = client
         .post(format!("http://{}/v1/tools/echo/execute", addr))
+        .header("authorization", AUTH_HEADER)
         .json(&json!({
             "tool": "echo", "params": {"message": "hello http"},
             "identity_labels": {"test": "label1"}
@@ -125,7 +148,7 @@ async fn test_http_execute_tool() {
 
 #[tokio::test]
 async fn test_http_execute_tool_not_found() {
-    let state = tentacle_transport_http::AppState::new(test_registry());
+    let state = tentacle_transport_http::AppState::new(test_registry()).with_caller_keys(test_keyring());
     let app = tentacle_transport_http::router(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -137,6 +160,7 @@ async fn test_http_execute_tool_not_found() {
     let client = reqwest::Client::new();
     let response = client
         .post(format!("http://{}/v1/tools/nonexistent/execute", addr))
+        .header("authorization", AUTH_HEADER)
         .json(&json!({"tool": "nonexistent", "params": {}}))
         .send()
         .await
@@ -152,7 +176,7 @@ async fn test_grpc_list_manifests() {
     use tentacle_transport_grpc::proto::tentacle_service_client::TentacleServiceClient;
     use tentacle_transport_grpc::proto::ListManifestsRequest;
 
-    let state = tentacle_transport_grpc::GrpcState::new(test_registry());
+    let state = tentacle_transport_grpc::GrpcState::new(test_registry()).with_caller_keys(test_keyring());
     let service = tentacle_transport_grpc::TentacleGrpcService::new(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -169,10 +193,11 @@ async fn test_grpc_list_manifests() {
         .await
         .unwrap();
 
-    let response = client
-        .list_manifests(ListManifestsRequest {})
-        .await
-        .unwrap();
+    let mut request = tonic::Request::new(ListManifestsRequest {});
+    request
+        .metadata_mut()
+        .insert("authorization", AUTH_HEADER.parse().unwrap());
+    let response = client.list_manifests(request).await.unwrap();
 
     let manifests = response.into_inner().manifests;
     assert_eq!(manifests.len(), 1);
@@ -186,7 +211,7 @@ async fn test_grpc_execute_tool() {
     use tentacle_transport_grpc::proto::tentacle_service_client::TentacleServiceClient;
     use tentacle_transport_grpc::proto::ExecuteToolRequest;
 
-    let state = tentacle_transport_grpc::GrpcState::new(test_registry());
+    let state = tentacle_transport_grpc::GrpcState::new(test_registry()).with_caller_keys(test_keyring());
     let service = tentacle_transport_grpc::TentacleGrpcService::new(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -213,6 +238,10 @@ async fn test_grpc_execute_tool() {
         trace_id: "trace-test".to_string(),
         seen_entropy_bloom: String::new(),
     };
+    let mut request = tonic::Request::new(request);
+    request
+        .metadata_mut()
+        .insert("authorization", AUTH_HEADER.parse().unwrap());
 
     let response = client.execute_tool(request).await.unwrap();
     let output = response.into_inner();
@@ -228,7 +257,7 @@ async fn test_grpc_execute_tool_not_found() {
     use tentacle_transport_grpc::proto::tentacle_service_client::TentacleServiceClient;
     use tentacle_transport_grpc::proto::ExecuteToolRequest;
 
-    let state = tentacle_transport_grpc::GrpcState::new(test_registry());
+    let state = tentacle_transport_grpc::GrpcState::new(test_registry()).with_caller_keys(test_keyring());
     let service = tentacle_transport_grpc::TentacleGrpcService::new(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -252,6 +281,10 @@ async fn test_grpc_execute_tool_not_found() {
         trace_id: String::new(),
         seen_entropy_bloom: String::new(),
     };
+    let mut request = tonic::Request::new(request);
+    request
+        .metadata_mut()
+        .insert("authorization", AUTH_HEADER.parse().unwrap());
 
     let result = client.execute_tool(request).await;
     assert!(result.is_err());
@@ -338,7 +371,7 @@ async fn test_cross_transport_consistency() {
     let message = "consistency test";
 
     // HTTP
-    let http_state = tentacle_transport_http::AppState::new(test_registry());
+    let http_state = tentacle_transport_http::AppState::new(test_registry()).with_caller_keys(test_keyring());
     let http_app = tentacle_transport_http::router(http_state);
     let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_addr = http_listener.local_addr().unwrap();
@@ -347,7 +380,7 @@ async fn test_cross_transport_consistency() {
     });
 
     // gRPC
-    let grpc_state = tentacle_transport_grpc::GrpcState::new(test_registry());
+    let grpc_state = tentacle_transport_grpc::GrpcState::new(test_registry()).with_caller_keys(test_keyring());
     let grpc_service = tentacle_transport_grpc::TentacleGrpcService::new(grpc_state);
     let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let grpc_addr = grpc_listener.local_addr().unwrap();
@@ -366,6 +399,7 @@ async fn test_cross_transport_consistency() {
     let client = reqwest::Client::new();
     let http_response = client
         .post(format!("http://{}/v1/tools/echo/execute", http_addr))
+        .header("authorization", AUTH_HEADER)
         .json(&json!({"tool": "echo", "params": {"message": message}}))
         .send()
         .await
@@ -386,6 +420,10 @@ async fn test_cross_transport_consistency() {
         trace_id: String::new(),
         seen_entropy_bloom: String::new(),
     };
+    let mut grpc_request = tonic::Request::new(grpc_request);
+    grpc_request
+        .metadata_mut()
+        .insert("authorization", AUTH_HEADER.parse().unwrap());
     let grpc_response = grpc_client.execute_tool(grpc_request).await.unwrap();
     let grpc_data: Value = serde_json::from_str(&grpc_response.into_inner().data).unwrap();
     let grpc_echo = grpc_data["echo"].as_str().unwrap();
@@ -416,7 +454,7 @@ async fn test_cross_transport_consistency() {
 #[tokio::test]
 async fn test_cross_transport_manifest_consistency() {
     // 三传输层的说明书索引应该一致
-    let http_state = tentacle_transport_http::AppState::new(test_registry());
+    let http_state = tentacle_transport_http::AppState::new(test_registry()).with_caller_keys(test_keyring());
     let http_app = tentacle_transport_http::router(http_state);
     let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_addr = http_listener.local_addr().unwrap();
@@ -424,7 +462,7 @@ async fn test_cross_transport_manifest_consistency() {
         axum::serve(http_listener, http_app).await.unwrap();
     });
 
-    let grpc_state = tentacle_transport_grpc::GrpcState::new(test_registry());
+    let grpc_state = tentacle_transport_grpc::GrpcState::new(test_registry()).with_caller_keys(test_keyring());
     let grpc_service = tentacle_transport_grpc::TentacleGrpcService::new(grpc_state);
     let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let grpc_addr = grpc_listener.local_addr().unwrap();
@@ -442,6 +480,7 @@ async fn test_cross_transport_manifest_consistency() {
     let client = reqwest::Client::new();
     let http_response = client
         .get(format!("http://{}/v1/manifest", http_addr))
+        .header("authorization", AUTH_HEADER)
         .send()
         .await
         .unwrap();
@@ -454,7 +493,11 @@ async fn test_cross_transport_manifest_consistency() {
     let mut grpc_client = TentacleServiceClient::connect(format!("http://{}", grpc_addr))
         .await
         .unwrap();
-    let grpc_response = grpc_client.list_manifests(ListManifestsRequest {}).await.unwrap();
+    let mut grpc_request = tonic::Request::new(ListManifestsRequest {});
+    grpc_request
+        .metadata_mut()
+        .insert("authorization", AUTH_HEADER.parse().unwrap());
+    let grpc_response = grpc_client.list_manifests(grpc_request).await.unwrap();
     let grpc_name = &grpc_response.into_inner().manifests[0].name;
 
     // MCP

@@ -243,6 +243,8 @@ impl Tool for TargetedScraper {
     fn execute(&self, req: ExecutionRequest) -> Result<ToolOutput, ToolError> {
         // 权限门先裁决：空 allowlist / 非法声明 / 未强制声明在参数解析与出网前拒绝。
         PermissionGate::authorize(&self.manifest, self.execution_surface())?;
+        // SD-05：直接调用也共享 freeze 与 Critical 批准门（批准前不出网）。
+        tentacle_core::security::guard_direct_execution(&self.manifest, &req)?;
         let policy = NetworkPolicy::from_entries(&self.manifest.permissions.network).map_err(
             |reason| {
                 ToolError::PermissionDenied(format!(
