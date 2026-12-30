@@ -11,7 +11,7 @@
 > - **受支持能力真实强制（Security-2，ADR-0005 Active）**：`NativeHttp`（`targeted_scraper`）要求非空合法 `permissions.network` allowlist（精确 DNS 名、至少两段后缀的 `*.suffix`、IPv4/IPv6 字面量；拒绝 `*`/scheme/path/port/userinfo/非 ASCII/非法标签），所有 URL 在任何 send 前预校验，禁用环境/宿主代理，解析前复核 allowlist 并过滤 DNS 结果（普通 hostname 仅公网全局单播；`localhost`/`*.localhost` 显式条目仅 loopback；私有地址只能由显式 IP 字面量条目直连，阻断 DNS rebinding），最多 5 跳同源重定向且逐跳校验；策略错误具名 `PermissionDenied`（`network_allowlist_required`/`invalid_permission_declaration[network]`/`network_policy_denied[...]`），HTTP 403 映射 `http_status=403`；NativeHttp 的 `filesystem`/`execute`/资源仍拒绝。WASM preopen 条目校验绝对路径/无 `..`/无控制字符，运行时 canonicalize 并拒绝不存在/非目录/symlink 根，guest `path_open` 的 `..`/绝对路径/symlink/悬空链接逃逸被阻断；非 WASM `filesystem` 仍拒绝。WASM/JS 的 `max_memory_mb`/`max_cpu_time_ms` 已由运行时真实封顶（WASM StoreLimits + epoch deadline；QuickJS 任务级堆限制 + 协变中断并区分 CPU/timeout），超限具名 `ExecutionFailed(resource_limit_exceeded[resource=memory limit_mb=...]` 或 `[resource=cpu_time limit_ms=...]`）且失败后可继续执行；0/溢出等非法声明在加载期 named-reject；Library/未支持字段继续拒绝。HTTP unary 与 `/execute_stream` 非权限失败一致返回 500 JSON 且保留具名错误正文。这是运行时内封顶，不是 OS 沙箱/OS 级 CPU 记账。
 > - **受控 CLI（CLI-1，2026-12-30，ADR-0004 Active）**：仅显式 `--cli-config <PATH>` 启用的 `trust-layer` `ControlledCliTool`（`route=trust-layer`、`permissions_enforced=false`、`non_sandbox=true`）；默认不构造/不注册/不可发现，不读环境变量/manifest/请求/loader 回落，配置/注册失败启动期 `exit(1)`。它只提供静态 allowlist（program 绝对路径可执行 + 拒绝 shell/代理 basename；argv 整 token 占位符、无 shell）、结构化请求（拒绝 `cwd`/`env`/`shell` 等未知字段与非法 argv）、固定工作区 cwd 与 `path_params` 逃逸/符号链接拒绝、`env_clear` + `env_allowlist`、超时与 stdout+stderr 合计上限、结构化输出和每调用一行 stderr JSON 审计（敏感参数名脱敏、不记录 env 值）。**不是沙箱，不强制 manifest permissions，也不关闭 SD-03；SD-05 的 freeze 与 Critical 批准门仍覆盖它（ADR-0007）**。
 > - 统一 runtime 不可用/加载失败/执行失败/权限拒绝一律具名失败结束，**不会**回落到 ProcessTool/外部进程；权限拒绝的 sandbox/JS 以 `PermissionDeniedTool` 保留索引但不可执行。
-> - **SD-03 未全部关闭；SD-05 首版已交付（ADR-0007 Active）**：Security-1 完成单一权限门/默认拒绝/传输一致性/trust-layer 边界；Security-2（ADR-0005 Active）完成受支持路径的 network allowlist、WASM 路径硬化与 WASM/JS 资源上限强制子集，但 SD-03 未全部关闭（仍非 OS 沙箱、非受支持能力继续拒绝）。SD-05 由 ADR-0007 关闭首版缺口：统一门顺序 freeze → 权限门 → Critical 批准门 → 执行、本机操作者 TTY 带外批准（`tentacle-operator`，真实 TTY 必需）、持久 AllowedOnce 审批账本与单次消费、持久 freeze（跨重启、撤销待批/已批、不强杀已运行工具）、HTTP/gRPC 每调用方密钥表（空表 fail-closed）与明确错误映射。诚实边界：首版人证是本地 OS 操作者控制台（同账户本机恶意自动化/物理入侵不在威胁模型；operator socket 0600 同主机、`tty`/`pid` 为本地进程自报）；stdio/MCP-stdio 是本机父进程信任边界，无网络 MCP；trust-layer 仍不强制 `permissions`；不含 Anaphase/Tuck 客户端密钥适配与 CAP/MCP 回调共识。CLI-1（ADR-0004 Active）只交付 trust-layer 受控 CLI。下文“安全策略引擎/宿主代签/旧动态共识回调”等其余能力仍属设计目标；`fs-mcp.*` 声明的 `execute:false`/只读文件系统在信任层不被强制。
+> - **SD-03 已按选项 C 签收 FIXED（2026-12-30，受支持路径；不宣称 OS 沙箱）；SD-05 首版已交付（ADR-0007 Active）**：Security-1 完成单一权限门/默认拒绝/传输一致性/trust-layer 边界；Security-2（ADR-0005 Active）完成受支持路径的 network allowlist、WASM 路径硬化与 WASM/JS 资源上限强制子集，SD-03 已由 Accountable 于 2026-12-30 按选项 C 签收为 FIXED（受支持路径；trust-layer/CLI 为例外；仍非 OS 沙箱、非受支持能力继续拒绝）。SD-05 由 ADR-0007 关闭首版缺口：统一门顺序 freeze → 权限门 → Critical 批准门 → 执行、本机操作者 TTY 带外批准（`tentacle-operator`，真实 TTY 必需）、持久 AllowedOnce 审批账本与单次消费、持久 freeze（跨重启、撤销待批/已批、不强杀已运行工具）、HTTP/gRPC 每调用方密钥表（空表 fail-closed）与明确错误映射。诚实边界：首版人证是本地 OS 操作者控制台（同账户本机恶意自动化/物理入侵不在威胁模型；operator socket 0600 同主机、`tty`/`pid` 为本地进程自报）；stdio/MCP-stdio 是本机父进程信任边界，无网络 MCP；trust-layer 仍不强制 `permissions`；不含 Anaphase/Tuck 客户端密钥适配与 CAP/MCP 回调共识。CLI-1（ADR-0004 Active）只交付 trust-layer 受控 CLI。下文“安全策略引擎/宿主代签/旧动态共识回调”等其余能力仍属设计目标；`fs-mcp.*` 声明的 `execute:false`/只读文件系统在信任层不被强制。
 > - 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md`、`docs/decisions/ADR-0003-permission-gate-default-deny-and-trust-layer-boundary.md`、`docs/decisions/ADR-0004-controlled-cli-trust-layer-boundary.md`、`docs/decisions/ADR-0005-capability-enforcement-network-filesystem-resources.md`、`docs/decisions/ADR-0006-deny-link-local-and-metadata-ip-literals.md`、`docs/decisions/ADR-0007-critical-approval-caller-auth-and-freeze.md`。
 
 ## 一、安全层总览
@@ -23,7 +23,7 @@
 | 完整性校验 | Manifest SHA-256 ↔ 执行体哈希 | 声明与执行密码学绑定 |
 | 权限声明 | Manifest `permissions` + 单一权限门默认拒绝（Security-1 裁定；Security-2 在受支持路径强制 network allowlist / WASM preopen / WASM·JS 内存·CPU 上限，未闭环字段继续具名拒绝） | 工具级 |
 | 运行时沙箱 | WASM（wasmtime）/ JS（QuickJS 协程）/ 命令（受限） | 隔离级 |
-| 宿主代签 | `requires_external_signer` 验证链 | 高敏操作 |
+| 宿主代签（设计目标；当前未实现，SD-06） | `requires_external_signer` 验证链 | 高敏操作（当前无强制点） |
 | 审计脱敏 | Schema 感知脱敏管道，默认开启不可绕过 | 日志级 |
 | 孤儿沙箱防御 | Stream Drop → 强制终止 | 流式级 |
 | 安全策略引擎 | 全局策略（设计目标；当前未实现，等价于按工具声明 + 权限门默认拒绝） | 策略级 |
@@ -34,7 +34,7 @@
 ### 2.1 完整性校验
 注册工具时计算实际执行体 SHA-256，与 Manifest `integrity.hash` 比对。不一致 → 拒绝注册 + 告警。
 
-### 2.2 权限声明（Security-1 单一门 + Security-2 受支持能力强制；SD-03 未全部关闭）
+### 2.2 权限声明（Security-1 单一门 + Security-2 受支持能力强制；SD-03 已按 C 签收 FIXED，受支持路径）
 ```json
 {
   "permissions": {
@@ -53,15 +53,17 @@
 - **NativeHttp（`targeted_scraper`）**：`permissions.network` 必须非空且全部条目合法（精确 DNS 名、`*.suffix` 至少两段、IPv4/IPv6 字面量；拒绝 `*`/scheme/path/port/userinfo）；`filesystem`/`execute`/资源仍拒绝。执行前先过门，全部 URL 预校验，禁用代理，逐跳同源重定向最多 5 跳，DNS 解析结果仅公网单播（`localhost`/`*.localhost` 仅 loopback；私有地址仅显式 IP 字面量条目可达），策略错误具名 `PermissionDenied`。
 - **trust-layer 例外（显式边界，不是强制）**：操作者 `--trust-layer` 登记的旧执行体与 `--cli-config` 登记的 `ControlledCliTool` 不做声明检查/强制，回执固定 `permissions_enforced=false` 并标注非沙箱；`fs-mcp.*` 的 `execute:false`/只读文件系统声明在该层不生效。
 - **错误具名**：HTTP 403 JSON `code=PERMISSION_DENIED`、gRPC `Code::PermissionDenied`、MCP JSON-RPC `-32003` `data.code=PERMISSION_DENIED`、stdio `permission denied:`；拒绝发生在工具执行/参数解析/出网之前。资源超限为 `ExecutionFailed` 且错误文本带 `resource_limit_exceeded[...]`；HTTP unary 与 `/execute_stream` 非权限失败均为 500 JSON 保留该文本，stdio `执行失败: ...`，gRPC `Internal` 保留文本，MCP `tool_error` 保留文本。
-- 仍属后续单：全局策略引擎、OS 沙箱/进程级隔离；SD-03 未全部关闭。SD-05 的 Critical 批准/调用方认证/freeze 已由 ADR-0007 实现（见 2.7）。
+- 仍属后续单：全局策略引擎、OS 沙箱/进程级隔离。SD-03 已按 C 签收 FIXED（受支持路径；trust-layer/CLI 例外）；SD-05 的 Critical 批准/调用方认证/freeze 已由 ADR-0007 实现（见 2.7）。
 
 ### 2.3 协程沙箱（四修正 3；主二进制统一 runtime 走 WASM/JS 沙箱，旧外部执行体默认具名拒绝或显式信任层）
 - **JS**：固定 worker 池（绑定物理核）+ QuickJS 多 context 协程调度；`set_interrupt_handler` + `AtomicBool` + `CancellationToken` → 协程级协作终止；`set_memory_limit` 默认限内存，Security-2 起任务级应用 `min(sandbox 默认, manifest max_memory_mb)` 并在任务间恢复；CPU 上限通过与 timeout 取更紧的 10ms 分段定时器 + 协变中断封顶并区分原因；移除 require/import 和文件/网络 API。**不在端侧开 OS 线程**
 - **WASM**：wasmtime，按权限配置 WASI preopen（Security-2 canonicalize 并校验根目录），`epoch_deadline` 超时/CPU 封顶强制终止；Security-2 起 manifest `max_memory_mb` 经 StoreLimits + ManifestResourceLimiter 真实封顶（初始内存/`memory.grow` 超限具名）
 - **命令**：默认编译期禁用（`no-native-commands`），启用时 `nobody` 用户 + ulimit + 可选 chroot
 
-### 2.4 宿主代签验证链
+### 2.4 宿主代签验证链（设计目标；当前未实现，SD-06）
 沙箱工具 `host_sign(payload)` → Manifest `requires_external_signer` → `target_domain ∈ allowed_signing_domains` → 频率限流 → 外部 KMS/MPC 代签。**私钥永不进入进程。**
+
+**当前实现状态（2026-12-30）**：上述链仅有 Manifest 字段/文档描述，`host_sign` 与字段消费者尚未实现；不得把它当作已生效的安全控制。跟踪见安全总账 SD-06。
 
 ### 2.5 审计日志与脱敏
 记录：时间/调用者/工具名/参数（脱敏）/凭证（脱敏）/时长/结果/资源。
@@ -101,7 +103,7 @@ require_consensus_for = ["critical"]
 
 ## 三、零信任凭证（安全红线）
 
-Tentacle 内存中**永无明文 Cookie/Token**：
+Tentacle 内存中**永无上游业务明文 Cookie/Token**（SD-05 的 HTTP/gRPC 调用方 key 是独立认证机制：服务端只保存 SHA-256，请求时在内存验证，不落明文；见 ADR-0007）：
 - 请求契约只接受 `identity_labels`（拒绝明文 credentials 字段）
 - 出网强制 `X-Identity-Label` 头
 - 真实凭证由 Tuck 在物理边缘注入（Helix 模式）

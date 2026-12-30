@@ -15,7 +15,7 @@ Tentacle 是一把"刀"——独立、可组合、自带说明书（Manifest）�
 - **自带说明书**：每个工具携带完整 Manifest（声明与执行体分离，SHA-256 密码学绑定）
 - **身份流转**：凭证标签流转（`identity_label`），不存储任何明文凭证
 - **渐进式觅食**：信息增益评估器 + 已见熵布隆过滤器，信息饱和即止
-- **沙箱安全**：完整性校验/运行时隔离/自动脱敏/孤儿沙箱防御；受支持执行路径已接入单一默认拒绝权限门（Security-1），并已真实强制网络 allowlist（NativeHttp）、WASM preopen 文件系统与 WASM/JS 内存/CPU 上限（Security-2 ADR-0005 Active，2026-12-30），并由 SD-05 交付统一的 Critical 人类带外批准门、持久全局停止态与 HTTP/gRPC 每调用方认证（ADR-0007 Active，2026-12-30）。SD-03 未全部关闭；SD-05 首版采用本机操作者 TTY 模型并保留明确边界（无网络批准 API、不强杀已运行工具、stdio/MCP-stdio 为本机父进程信任边界）；trust-layer 为显式 opt-in 且**不强制** `permissions`）
+- **沙箱安全**：完整性校验/运行时隔离/自动脱敏/孤儿沙箱防御；受支持执行路径已接入单一默认拒绝权限门（Security-1），并已真实强制网络 allowlist（NativeHttp）、WASM preopen 文件系统与 WASM/JS 内存/CPU 上限（Security-2 ADR-0005 Active，2026-12-30），并由 SD-05 交付统一的 Critical 人类带外批准门、持久全局停止态与 HTTP/gRPC 每调用方认证（ADR-0007 Active，2026-12-30）。SD-03 已于 2026-12-30 按选项 C 签收为 FIXED（受支持路径；trust-layer/CLI 为例外；不宣称 OS 沙箱、不防恶意 manifest 自声明全部权限）；SD-05 首版采用本机操作者 TTY 模型并保留明确边界（无网络批准 API、不强杀已运行工具、stdio/MCP-stdio 为本机父进程信任边界）；trust-layer 为显式 opt-in 且**不强制** `permissions`）
 - **Critical 人类带外批准（SD-05）**：本机操作者 TTY（`tentacle-operator`）对 Critical 工具批准/拒绝；持久全局停止态；AllowedOnce 单次批准句柄（ADR-0007 Active）；不存在自动同意路径或网络批准端点
 
 ## 分支说明
@@ -51,7 +51,7 @@ Tentacle 是一把"刀"——独立、可组合、自带说明书（Manifest）�
 | 能力 | 状态 | 说明 |
 |---|---|---|
 | 工具说明书（Manifest） | ✅ | 声明与执行体分离，SHA-256 完整性校验，渐进披露索引 |
-| 凭证标签流转 | ✅ | `identity_labels` 三传输层统一，明文凭证永不在 Tentacle 内存（Tuck 物理边缘注入） |
+| 凭证标签流转 | ✅ | `identity_labels` 三传输层统一，上游业务明文凭证永不在 Tentacle 内存（Tuck 物理边缘注入）；HTTP/gRPC 另用调用方认证 key，请求时内存校验、仅保存 SHA-256（ADR-0007） |
 | 渐进式觅食 | ✅ | `ForagingEvaluator` 纯统计信息增益评估（0 Token），多维停止条件，中文 2-Gram 分词 |
 | 已见熵布隆过滤器 | ✅ | 可选 `bloom` feature，对接 Callosum，跨会话免重复采集 |
 | WASM 沙箱 | ✅ | wasmtime v26 + epoch_deadline 超时 + WASI preview1（stdout 捕获 + preopen 规范化/校验；manifest 内存/CPU 上限真实强制） |
@@ -82,7 +82,7 @@ Tentacle 是一把"刀"——独立、可组合、自带说明书（Manifest）�
 - **当前 fixtures 处置**：`calc`/`numbers`/`rate` 已迁移为沙箱 JS（`calc` 为纯 JS 算术，无 `python3` 依赖）；`weather`/`web_search`/`fs-mcp.*` 保持 legacy Node，仍可发现/索引，默认**具名拒绝**（仅显式 `--trust-layer <name>` 才走信任层）。
 - **受控 CLI（CLI-1，2026-12-30，ADR-0004 Active）**：仅操作者显式 `--cli-config <PATH>` 才注册 `trust-layer` `ControlledCliTool`（`route=trust-layer`、`permissions_enforced=false`、`non_sandbox=true`）。**默认完全关闭**：环境变量、manifest、请求参数、loader 失败都不能启用/回落；配置非法或工具名冲突启动期 fail-closed（`exit(1)`），不启动传输服务。约束包括：静态命令 allowlist（program 必须是绝对路径可执行文件，拒绝 shell/代理 basename；argv 只接受整 token 占位符，绝不经 shell）、结构化请求 `{"command":"<alias>","args":{...}}`（`cwd`/`env`/`shell` 等未知字段或非法 argv 在 spawn 前具名拒绝）、子进程 cwd 固定配置的 `workspace_root` 且 `path_params` 拒绝逃逸/符号链接、`env_clear` 后仅 `env_allowlist`、超时与 stdout+stderr 合计输出上限、结构化 `ToolOutput`（exit_code/stdout/stderr/duration/trust-layer 标记）、每次调用 stderr 单行 JSON 审计（`[controlled-cli] audit ...`，敏感参数名脱敏、不记录 env 值）。它**不是沙箱**、**不强制 manifest permissions**；不宣称完成 SD-03；SD-05 的 freeze 与 Critical 批准门仍覆盖它（ADR-0007）。
 - **Critical 人类带外批准、调用方认证与停止态（SD-05，2026-12-30，ADR-0007 Active）**：所有执行路径统一顺序为 freeze → 权限门 → Critical 批准门 → 执行（stdio/HTTP/gRPC/MCP、unary/stream 与工具内部直接调用均覆盖）。有效 Critical = manifest `Critical` ∪ 操作者启动期 `--critical-policy` 静态列表（五类窄集合、最多 64 项，不能降级 manifest Critical）。批准采用 `--security-state-dir` 下的持久 AllowedOnce 账本（0700/0600；句柄响应返回一次、账本只存 SHA-256；绑定 tool + 已认证 caller + 规范化参数动作指纹 + 过期时间；TTL 默认 120000ms，有队列/单 caller 上限；重启将旧 Pending/Approved 置为 InvalidatedRestart；单次消费先持久化成功再执行；请求线程不挂起等待）。唯一批准根是本机真实 TTY 的 `tentacle-operator --security-state-dir <DIR>`，经 0600 本机 Unix socket 执行 `approve`/`deny`/`freeze`/`unfreeze`/`status`；无网络批准端点（`POST /v1/freeze` 为 404），`--consensus` 任值启动期 `exit(1)`，历史 `NoopConsensus` 自动同意已移除。`freeze` 跨重启持久、撤销待批/已批并阻断所有新执行（含 trust-layer/受控 CLI），但不会强杀已运行工具。HTTP/gRPC 使用 `--caller-keys <PATH>` 每调用方密钥表（`<key_id>.<secret>`，服务端只存 SHA-256；scope `execute`/`manifest:read`；支持 revoked/not_after）；空表 fail-closed（503/Unavailable `GATE_AUTH_UNAVAILABLE`）。审批句柄载体：HTTP/gRPC metadata `x-tentacle-approval-handle`、stdio 顶层 `approval_handle`、MCP `_meta.approvalHandle`。HTTP 待批 428 `APPROVAL_PENDING`、拒绝/停止 403、不可用/状态损坏 503；gRPC 待批 `FailedPrecondition`、拒绝/停止 `PermissionDenied`、不可用 `Unavailable`；MCP 映射 `-32004..-32008`；stdio 返回机器可读 JSON code。诚实边界：首版人证是本地 OS 操作者控制台（同账户本机恶意自动化/物理入侵不在威胁模型；socket 0600 同主机，`tty`/`pid` 为本地进程自报）；stdio/MCP-stdio 是本机父进程信任边界；当前无网络 MCP；trust-layer 仍不强制 `permissions`；本单不含 Anaphase/Tuck 客户端密钥适配与 CAP/MCP 回调共识；仍非 OS 沙箱。详见 `docs/decisions/ADR-0007-critical-approval-caller-auth-and-freeze.md`。
-- **SD-03 未全部关闭；SD-05 首版已交付**：Security-1 关闭单一权限门/默认拒绝/传输一致性；Security-2（ADR-0005 Active）关闭受支持路径的 network/filesystem/resources 强制子集；SD-05（ADR-0007 Active）交付统一的 Critical 批准/调用方认证/停止态子集并保留上述边界。SD-03 **未全部关闭**（无 OS 沙箱，未支持能力继续具名拒绝）。本单不是 OS 沙箱；trust-layer（含 CLI-1 受控 CLI，ADR-0004 Active）仍不强制 `permissions` 且明确不是沙箱，但 freeze 与 Critical 批准门同样覆盖它。全部 E2E 只用本地临时目录/回环端口与合成数据，不触真实凭据、live 系统或公网。
+- **SD-03 已按选项 C 签收 FIXED（2026-12-30，受支持路径）；SD-05 首版已交付**：Security-1 关闭单一权限门/默认拒绝/传输一致性；Security-2（ADR-0005 Active）关闭受支持路径的 network/filesystem/resources 强制子集；SD-05（ADR-0007 Active）交付统一的 Critical 批准/调用方认证/停止态子集并保留上述边界。SD-03 **已按选项 C 签收 FIXED（受支持路径；trust-layer/CLI 例外；不宣称 OS 沙箱，未支持能力继续具名拒绝）**。本单不是 OS 沙箱；trust-layer（含 CLI-1 受控 CLI，ADR-0004 Active）仍不强制 `permissions` 且明确不是沙箱，但 freeze 与 Critical 批准门同样覆盖它。全部 E2E 只用本地临时目录/回环端口与合成数据，不触真实凭据、live 系统或公网。
 - 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md`、`docs/decisions/ADR-0003-permission-gate-default-deny-and-trust-layer-boundary.md`、`docs/decisions/ADR-0004-controlled-cli-trust-layer-boundary.md`、`docs/decisions/ADR-0005-capability-enforcement-network-filesystem-resources.md`、`docs/decisions/ADR-0006-deny-link-local-and-metadata-ip-literals.md`、`docs/decisions/ADR-0007-critical-approval-caller-auth-and-freeze.md` 与 `docs/spec/safety.md`。
 
 ## 生态对齐链
@@ -138,7 +138,7 @@ echo '{"tool":"mock","params":{"input":"test"}}' | ./target/release/tentacle
 # 指定插件目录
 ./target/release/tentacle --transport stdio --plugins-dir ./fixtures
 
-# 旧 Node/外部执行体 fixtures 默认具名拒绝；只有显式登记才走信任层（审计日志可查；非沙箱；SD-03 未全关，freeze/Critical 门仍生效）
+# 旧 Node/外部执行体 fixtures 默认具名拒绝；只有显式登记才走信任层（审计日志可查；非沙箱；trust-layer 属 SD-03 明确例外（受支持路径已签收 FIXED）；freeze/Critical 门仍生效）
 ./target/release/tentacle --transport stdio --plugins-dir ./fixtures --trust-layer weather
 
 # 显式启用受控 CLI（trust-layer；默认关闭；不是沙箱；CLI-1）：

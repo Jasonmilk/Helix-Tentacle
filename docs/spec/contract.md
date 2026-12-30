@@ -75,13 +75,13 @@ MCP 协议标准的 `tools/call` 请求支持 `_meta` 扩展字段，Tentacle �
 - 未知顶层字段（`cwd`/`env`/`shell`/其它）→ `PermissionDenied`，具名 `cli_invalid_request[unexpected_param=...]`；未登记命令 → `cli_command_not_allowed[command=...]`；参数缺失/多余/非字符串/超过 `max_arg_bytes`/含 NUL → `cli_argv_invalid[...]`；`path_params` 绝对路径/`..`/符号链接逃逸/悬空链接 → `cli_workspace_escape[...]`。上述拒绝均在 spawn 前发生，经传输层映射为 HTTP 403 `code=PERMISSION_DENIED`、gRPC `Code::PermissionDenied`、MCP `-32003` `data.code=PERMISSION_DENIED`、stdio `permission denied:`。
 - 执行成功或进程以非零退出码结束均返回 `ToolOutput.success`，`data` 字段：`command`、`exit_code`、`success`、`stdout`、`stderr`、`duration_ms`、`route="trust-layer"`、`permissions_enforced=false`、`non_sandbox=true`。超时/输出（stdout+stderr 合计）超限/启动失败返回 `ExecutionFailed` 具名 `cli_timeout[command=... timeout_ms=...]`、`cli_output_limit_exceeded[command=... stream=... limit_bytes=...]`、`cli_spawn_failed[command=...]`，按既有非权限错误语义传输（HTTP 500 等）。
 - 每次调用向 stderr 写单行 JSON 审计 `[controlled-cli] audit ...`（allow/deny/error；含 tool/decision/command/argv/cwd/exit_code/duration_ms/route/permissions_enforced/non_sandbox/reason；敏感参数名值脱敏为 `<redacted>`，deny 时 argv 为 null；不写 env 值/完整请求 params/stdout/stderr 内容）。
-- `ControlledCliTool` 的 `execution_surface` 为 `TrustLayer`，执行前经 `PermissionGate` 取得 `permissions_enforced=false` 回执；**不强制 manifest permissions、不是沙箱**。本契约不宣称完成 SD-03；SD-05 的 freeze 与 Critical 批准门仍覆盖受控 CLI（ADR-0007）。
+- `ControlledCliTool` 的 `execution_surface` 为 `TrustLayer`，执行前经 `PermissionGate` 取得 `permissions_enforced=false` 回执；**不强制 manifest permissions、不是沙箱**。本层属选项 C 明确例外；SD-03 已按 C 签收 FIXED（仅受支持路径）；SD-05 的 freeze 与 Critical 批准门仍覆盖受控 CLI（ADR-0007）。
 
 ### 1.4 能力强制错误契约（Security-2，ADR-0005 Active）
 
 - **权限声明/目标拒绝**：`ToolError::PermissionDenied`，错误文本保留 `permission_denied[tool=...]` 及具名原因（`network_allowlist_required`、`invalid_permission_declaration[network]`、`unsupported_permission[...]`、`network_policy_denied[host_not_allowed|ip_literal_not_allowed|scheme_not_allowed|credentials_not_allowed|dns_resolved_to_disallowed_address|network_policy_redirect_denied[...]|http_status=403]`）；按 Security-1 四传输映射（HTTP 403 JSON `code=PERMISSION_DENIED`，gRPC `Code::PermissionDenied`，MCP `-32003`，stdio `permission denied:`）。
 - **资源超限**：`ToolError::ExecutionFailed`，错误文本含 `resource_limit_exceeded[resource=memory limit_mb={mb}]` 或 `resource_limit_exceeded[resource=cpu_time limit_ms={ms}]`；非法 0/溢出声明在加载期 `NamedReject`（`invalid_permission_declaration[resources]`，执行时 `PermissionDenied`）。非权限错误传输语义：HTTP `/execute` 与 `/execute_stream` 均为 `500` JSON `{"error":"...具名文本..."}`（stream 不再返回空 SSE）；stdio `{"ok":false,"error":"执行失败: ..."}`；gRPC `Internal` 含 `execution failed: ...`；MCP `tool_error` 含具名文本。
-- **适用边界**：仅 `targeted_scraper` 的 `NativeHttp` allowlist、WASM preopen 文件系统与 WASM/JS `max_memory_mb`/`max_cpu_time_ms`；trust-layer 成员仍不检查/不强制 `permissions`，不是沙箱；不做 OS 沙箱，SD-03 未全部关闭；SD-05 的 Critical 批准/调用方认证/freeze 见 §1.5（ADR-0007）。
+- **适用边界**：仅 `targeted_scraper` 的 `NativeHttp` allowlist、WASM preopen 文件系统与 WASM/JS `max_memory_mb`/`max_cpu_time_ms`；trust-layer 成员仍不检查/不强制 `permissions`，不是沙箱；不做 OS 沙箱；SD-03 已按 C 签收 FIXED（受支持路径；trust-layer 例外）；SD-05 的 Critical 批准/调用方认证/freeze 见 §1.5（ADR-0007）。
 
 ### 1.5 SD-05 Critical 批准、调用方认证与停止态契约（ADR-0007 Active）
 
@@ -99,7 +99,7 @@ MCP 协议标准的 `tools/call` 请求支持 `_meta` 扩展字段，Tentacle �
   - gRPC：待批 `FailedPrecondition("APPROVAL_PENDING: <challenge JSON>")`；拒绝/停止 `PermissionDenied("APPROVAL_DENIED: ..."/"EXECUTION_FROZEN: ...")`；不可用 `Unavailable`。
   - MCP JSON-RPC：`-32004 APPROVAL_PENDING`（data 带 challenge 字段）、`-32005 APPROVAL_DENIED`、`-32006 EXECUTION_FROZEN`、`-32007 APPROVAL_UNAVAILABLE`、`-32008 SECURITY_STATE_UNAVAILABLE`；权限仍 `-32003`。
   - stdio：待批/拒绝/停止/不可用返回机器可读 JSON code；权限拒绝保持 `permission denied: ...`。
-- **适用边界**：首版人证是本地 OS 操作者控制台（同账户本机恶意自动化/物理入侵不在威胁模型；operator socket 0600 同主机、`tty`/`pid` 为本地进程自报）；stdio/MCP-stdio 为本机父进程信任边界，当前无网络 MCP；trust-layer 仍不强制 `permissions`（但受 freeze 与 Critical 批准门覆盖）；本契约不含 Anaphase/Tuck 客户端密钥适配与 CAP/MCP 回调共识；仍非 OS 沙箱，SD-03 未全部关闭。
+- **适用边界**：首版人证是本地 OS 操作者控制台（同账户本机恶意自动化/物理入侵不在威胁模型；operator socket 0600 同主机、`tty`/`pid` 为本地进程自报）；stdio/MCP-stdio 为本机父进程信任边界，当前无网络 MCP；trust-layer 仍不强制 `permissions`（但受 freeze 与 Critical 批准门覆盖）；本契约不含 Anaphase/Tuck 客户端密钥适配与 CAP/MCP 回调共识；仍非 OS 沙箱；SD-03 已按 C 签收 FIXED（受支持路径；trust-layer 例外）。
 
 ## 二、凭证标签流转契约（T05，四修正 1）
 
@@ -116,7 +116,9 @@ POST /v1/tools/execute
 
 > 三传输层统一流转流程见 §3.3。
 
-### 2.2 宿主代签
+### 2.2 宿主代签（设计目标；当前未实现，SD-06）
+> 当前实现状态（2026-12-30）：`requires_external_signer` / `allowed_signing_domains` / `rate_limit_per_minute` 与 `host_sign` 链尚未实现，不得当作已生效的安全控制；跟踪见安全总账 SD-06。
+
 沙箱内 `host_sign(payload)` → 宿主验证链：
 1. `Manifest.requires_external_signer == true`
 2. `payload.target_domain ∈ allowed_signing_domains`
@@ -147,7 +149,7 @@ Tentacle 的 gRPC 传输层语义与 CI-144（生态血液语言）对齐：
 | CI-144 层 | Tentacle 对应 | 说明 |
 |---|---|---|
 | **INTENT-7**（意图语义） | `ExecuteToolRequest.tool` + `params` | 工具名即意图动词，params 即意图参数 |
-| **CAPABILITY-13**（能力认证） | Manifest `security_level` + `permissions` | 工具能力声明，Anaphase 据此决定是否需要 HITL；Security-1（2026-12-30）起 Tentacle 在受支持执行路径按声明过单一权限门（无强制点的非空声明具名拒绝；trust-layer 成员含 CLI-1 `ControlledCliTool` 不强制 `permissions`，SD-03 未全部关闭） |
+| **CAPABILITY-13**（能力认证） | Manifest `security_level` + `permissions` | 工具能力声明，Anaphase 据此决定是否需要 HITL；Security-1（2026-12-30）起 Tentacle 在受支持执行路径按声明过单一权限门（无强制点的非空声明具名拒绝；trust-layer 成员含 CLI-1 `ControlledCliTool` 不强制 `permissions`，SD-03 已按 C 签收，受支持路径；trust-layer 例外） |
 | **BIND-19**（传输绑定） | gRPC 二进制帧（生产环境）/ JSON（调试） | 双模通信，二进制极致节能，JSON 白盒可观测 |
 | **INTENT-7-SECURE**（安全层） | `identity_labels` + Tuck 物理注入 | 凭证标签流转，明文凭证永不进入 Tentacle 内存 |
 
@@ -199,7 +201,7 @@ Tentacle 的 gRPC 传输层语义与 CI-144（生态血液语言）对齐：
 >
 > CLI-1 受控 CLI 的 allowlist/参数/路径拒绝同样返回 `PermissionDenied` 并复用上述四传输映射；其超时/输出上限/启动失败为 `ExecutionFailed`，按既有非权限错误传输语义。
 >
-> 其它工具错误仍按既有传输语义（HTTP `/execute` 与 `/execute_stream` 均 500 JSON 且保留 `e.to_string()` 具名文本 [Security-2 起 stream 不再空 SSE]；gRPC Internal 含具名文本；MCP `tool_error` result 含具名文本；stdio `执行失败: ...`）。SD-03 未全部关闭；SD-05 的 Critical 批准/调用方认证/freeze 映射见 §1.5（ADR-0007 Active）；历史 Helix/MCP 回调共识与 `NoopConsensus` 不在当前实现中。
+> 其它工具错误仍按既有传输语义（HTTP `/execute` 与 `/execute_stream` 均 500 JSON 且保留 `e.to_string()` 具名文本 [Security-2 起 stream 不再空 SSE]；gRPC Internal 含具名文本；MCP `tool_error` result 含具名文本；stdio `执行失败: ...`）。SD-03 已按 C 签收（受支持路径；不宣称 OS 沙箱）；SD-05 的 Critical 批准/调用方认证/freeze 映射见 §1.5（ADR-0007 Active）；历史 Helix/MCP 回调共识与 `NoopConsensus` 不在当前实现中。
 
 > **觅食终止**（`LowInformationGain`/`MaxPagesReached`/`ZeroGainStreak`）不视为错误——单步 200 OK + `stop_reason` 元数据；流式正常关闭 SSE 连接。
 
