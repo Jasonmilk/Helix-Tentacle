@@ -10,8 +10,10 @@
 //!   - IPv4 / IPv6 字面量（IPv6 可带方括号；用于显式允许该地址）。
 //!   条目拒绝 scheme、path、port、userinfo、空白/控制字符、非法 DNS 标签。
 //! - URL 只允许 `http` / `https`，拒绝带 userinfo 的 URL。
-//! - IP 字面量 URL：必须与 allowlist 中的精确 IP 条目一致（包括 loopback/私有/metadata；
-//!   操作者显式写 IP 字面量即视为明确允许该地址）。
+//! - IP 字面量 URL：必须与 allowlist 中的精确 IP 条目一致；但链路本地与云元数据地址
+//!   （`169.254.0.0/16`、`fe80::/10`、`100.100.100.200`、`168.63.129.16`、`fd00:ec2::254`）
+//!   无论是否被显式列出都无条件拒绝（E0 / ADR-0006）。loopback/RFC1918/其它 ULA 私网
+//!   仍可由操作者显式 IP 条目允许。
 //! - 主机名 URL：必须先匹配主机名条目；其 DNS 解析结果只允许公网全局单播地址；
 //!   `localhost` / `*.localhost` 显式主机条目允许解析到 loopback（仅 loopback）。
 //!   普通 hostname 解析到 private/link-local/metadata 等非公网地址一律拒绝
@@ -56,6 +58,12 @@ impl NetworkPolicy {
                 }
                 EntryRule::Ip(ip) => {
                     let ip = canonical_ip(ip);
+                    if is_link_local_or_metadata_ip(ip) {
+                        return Err(format!(
+                            "ip_literal_forbidden[entry={}]: 链路本地/云元数据地址禁止写入 permissions.network",
+                            entry
+                        ));
+                    }
                     if !policy.ips.contains(&ip) {
                         policy.ips.push(ip);
                     }
@@ -123,6 +131,12 @@ impl NetworkPolicy {
             .unwrap_or(raw);
         if let Ok(ip) = unbracketed.parse::<IpAddr>() {
             let canonical = canonical_ip(ip);
+            if is_link_local_or_metadata_ip(canonical) {
+                return Err(format!(
+                    "ip_literal_forbidden[host={}]: 链路本地/云元数据地址无条件拒绝",
+                    raw
+                ));
+            }
             if self.ips.contains(&canonical) {
                 return Ok(());
             }
@@ -165,6 +179,12 @@ impl NetworkPolicy {
             .unwrap_or(raw);
         if let Ok(ip) = unbracketed.parse::<IpAddr>() {
             let canonical = canonical_ip(ip);
+            if is_link_local_or_metadata_ip(canonical) {
+                return Err(format!(
+                    "ip_literal_forbidden[host={}]: 链路本地/云元数据地址无条件拒绝",
+                    raw
+                ));
+            }
             if self.ips.contains(&canonical) {
                 return Ok(vec![ip]);
             }
@@ -291,6 +311,25 @@ pub fn canonical_ip(ip: IpAddr) -> IpAddr {
             None => IpAddr::V6(v6),
         },
         other => other,
+    }
+}
+
+/// 链路本地或云元数据地址：显式 IP 字面量允许规则也永远不能放行。
+pub fn is_link_local_or_metadata_ip(ip: IpAddr) -> bool {
+    match canonical_ip(ip) {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let link_local = o[0] == 169 && o[1] == 254;
+            let alibaba_metadata = v4 == Ipv4Addr::new(100, 100, 100, 200);
+            let azure_wireserver = v4 == Ipv4Addr::new(168, 63, 129, 16);
+            link_local || alibaba_metadata || azure_wireserver
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            let link_local = (seg[0] & 0xffc0) == 0xfe80;
+            let aws_imds_v6 = v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+            link_local || aws_imds_v6
+        }
     }
 }
 
@@ -552,16 +591,72 @@ mod tests {
     }
 
     #[test]
-    fn explicit_ip_literal_is_allowed_for_private_metadata_but_not_hostname_rebinding() {
-        let p = policy(&["169.254.169.254", "10.1.2.3"]);
-        assert!(p
-            .check_url_parts("http", "169.254.169.254", None, false)
-            .is_ok());
-        assert!(p.check_url_parts("http", "10.1.2.3", None, false).is_ok());
-        // 即使有 IP 条目，普通主机名解析到该 IP 也不允许
+    fn explicit_ip_literal_allows_private_loopback_ula_but_unconditionally_rejects_link_local_and_metadata() {
+        // 私网、loopback、其它 ULA 私网仍由显式 IP 条目允许
+        let p = policy(&[
+            "10.1.2.3", "172.16.0.9", "192.168.1.20", "127.0.0.1", "[::1]", "fd12::1",
+        ]);
+        for host in [
+            "10.1.2.3", "172.16.0.9", "192.168.1.20", "127.0.0.1", "[::1]", "fd12::1",
+        ] {
+            assert!(
+                p.check_url_parts("http", host, Some(8080), false).is_ok(),
+                "private explicit ip should remain allowed: {host}"
+            );
+        }
+        // 即使有 IP 条目，普通主机名解析到私网 IP 也不允许
         let err = p
-            .filter_resolved_ips("metadata.test", &["169.254.169.254".parse().unwrap()])
+            .filter_resolved_ips("metadata.test", &["10.1.2.3".parse().unwrap()])
             .unwrap_err();
         assert!(err.contains("host_not_allowed"), "{err}");
+
+        // E0：链路本地/云元数据地址无论是否显式列出都必须拒绝
+        let forbidden = [
+            "169.254.169.254",
+            "169.254.1.1",
+            "100.100.100.200",
+            "168.63.129.16",
+            "fe80::1",
+            "[fe80::1]",
+            "febf::1",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+        ];
+        for host in forbidden {
+            let err = NetworkPolicy::from_entries(&[host.to_string()])
+                .expect_err(&format!("allowlist must reject forbidden entry: {host}"));
+            assert!(err.contains("ip_literal_forbidden"), "{host}: {err}");
+            let ip: IpAddr = host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse()
+                .unwrap();
+            assert!(
+                is_link_local_or_metadata_ip(ip),
+                "predicate must classify forbidden address: {host}"
+            );
+        }
+        // 运行时入口同样兜底拒绝（即便未来出现绕过编译的路径）
+        let p_for_private = policy(&["10.1.2.3"]);
+        for host in forbidden {
+            let err = p_for_private
+                .check_url_parts("http", host, None, false)
+                .unwrap_err();
+            assert!(
+                err.contains("ip_literal_forbidden") || err.contains("ip_literal_not_allowed"),
+                "{host}: {err}"
+            );
+            let ip: IpAddr = host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse()
+                .unwrap();
+            if is_link_local_or_metadata_ip(ip) {
+                let err = p_for_private
+                    .filter_resolved_ips(host, &[ip])
+                    .unwrap_err();
+                assert!(err.contains("ip_literal_forbidden"), "{host}: {err}");
+            }
+        }
     }
 }
