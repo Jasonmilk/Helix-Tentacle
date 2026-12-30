@@ -15,14 +15,14 @@ Tentacle 是一把"刀"——独立、可组合、自带说明书（Manifest）�
 - **自带说明书**：每个工具携带完整 Manifest（声明与执行体分离，SHA-256 密码学绑定）
 - **身份流转**：凭证标签流转（`identity_label`），不存储任何明文凭证
 - **渐进式觅食**：信息增益评估器 + 已见熵布隆过滤器，信息饱和即止
-- **沙箱安全**：完整性校验/运行时隔离/自动脱敏/孤儿沙箱防御；受支持执行路径已接入单一默认拒绝权限门（Security-1），但 `network` allowlist、资源配额硬接线与 Critical 共识/调用方认证仍未完成（SD-03 未全部关闭 / SD-05 OPEN；trust-layer 为显式 opt-in 且**不强制** `permissions`）
+- **沙箱安全**：完整性校验/运行时隔离/自动脱敏/孤儿沙箱防御；受支持执行路径已接入单一默认拒绝权限门（Security-1），并已真实强制网络 allowlist（NativeHttp）、WASM preopen 文件系统与 WASM/JS 内存/CPU 上限（Security-2 ADR-0005 Active，2026-12-30）；Critical 共识/调用方认证仍未完成（SD-03 未全部关闭 / SD-05 OPEN；trust-layer 为显式 opt-in 且**不强制** `permissions`）
 - **共识可选**：动态共识适配（Standalone 终端确认 / Helix CAP / MCP 回调）
 
 ## 分支说明
 
 | 分支 | 内容 | 状态 |
 |---|---|---|
-| **`rs`**（当前） | Rust 重构版，phyt-DNA 方法论治理 | **P6 生态联调进行中（M1.5 grpc+fixture 完成；统一 runtime loader + Security-1 权限门 + CLI-1 受控 CLI 2026-12-30）**（199 tests 通过） |
+| **`rs`**（当前） | Rust 重构版，phyt-DNA 方法论治理 | **P6 生态联调进行中（M1.5 grpc+fixture 完成；统一 runtime loader + Security-1 权限门 + CLI-1 受控 CLI + Security-2 能力强制 ADR-0005 Active 2026-12-30）**（222 tests 通过） |
 | **`main`** | 早期 Python 版 | **保留为哲学历史参考**（历史永不删除，按需加载） |
 
 ## 阶段总览
@@ -54,8 +54,8 @@ Tentacle 是一把"刀"——独立、可组合、自带说明书（Manifest）�
 | 凭证标签流转 | ✅ | `identity_labels` 三传输层统一，明文凭证永不在 Tentacle 内存（Tuck 物理边缘注入） |
 | 渐进式觅食 | ✅ | `ForagingEvaluator` 纯统计信息增益评估（0 Token），多维停止条件，中文 2-Gram 分词 |
 | 已见熵布隆过滤器 | ✅ | 可选 `bloom` feature，对接 Callosum，跨会话免重复采集 |
-| WASM 沙箱 | ✅ | wasmtime v26 + epoch_deadline 超时 + WASI preview1（stdout 捕获 + 文件系统权限） |
-| JS 协程沙箱 | ✅ | rquickjs + worker 池（与 CPU 核心数绑定）+ 协变中断 + 内存限制 |
+| WASM 沙箱 | ✅ | wasmtime v26 + epoch_deadline 超时 + WASI preview1（stdout 捕获 + preopen 规范化/校验；manifest 内存/CPU 上限真实强制） |
+| JS 协程沙箱 | ✅ | rquickjs + worker 池（与 CPU 核心数绑定）+ 协变中断 + 每任务 manifest 内存/CPU 上限 |
 | 插件热插拔 | ✅ | 可选 `hot-reload` feature（默认不启用），文件系统监听，索引实时更新 |
 | 动态共识适配 | ✅ | Standalone 终端确认 / Helix CAP / MCP 回调三模式 |
 | 全传输层集成测试 | ✅ | 11 个端到端测试，HTTP/gRPC/MCP 跨传输层一致性验证 |
@@ -74,13 +74,14 @@ Tentacle 是一把"刀"——独立、可组合、自带说明书（Manifest）�
 | 旧 Node/CommonJS `.js` 或其他外部执行体 | 默认**具名拒绝**（`runtime_rejected`，原因 `legacy_node_script` / `unsupported_executable_extension`） | Manifest 仍可发现/索引；绝不启动进程 |
 | 上述旧执行体由 `--trust-layer <TOOL>` 显式列名（可重复，默认空） | 显式信任层：`TrustedProcessTool`（`route=trust-layer`） | 启动日志列出成员与理由（`trust-layer 成员 tool=... reason=...`），执行日志 `[trust-layer] execute ... permission_enforced=false non_sandbox=true`；**不是沙箱**，不做权限强制 |
 
-- **单一权限门（Security-1，2026-12-30）**：`tentacle_core::permission::PermissionGate` 是唯一权限决策点；stdio、HTTP（`/execute` + `/execute_stream`）、gRPC（`ExecuteTool` + `ExecuteToolStream`）、MCP `tools/call`、`RuntimeLoader`、`PluginLoader`、内置工具与沙箱库入口全部调用它。受支持 `unified-runtime` 路径上，无强制点的声明在副作用前具名拒绝：`network`（allowlist 属 Security-2）、`execute:true`、`max_memory_mb`/`max_cpu_time_ms`（配额接线属 Security-2）、非 WASM 的 `filesystem`；WASM `filesystem` 保留既有 preopen 强制；空权限纯计算继续允许。非法权限条目与空名 manifest 在加载/注册时拒绝；`PermissionDenied` 映射为 HTTP 403 JSON `code=PERMISSION_DENIED`、gRPC `Code::PermissionDenied`、MCP JSON-RPC error `-32003`（`data.code=PERMISSION_DENIED`）、stdio `permission denied:`。
-- **信任层边界（ADR-0002 保持不变，ADR-0003 重申）**：信任层成员是操作者静态显式 opt-in；其 manifest `permissions` **不被检查/不强制**（权限门回执显式 `permissions_enforced=false`，且成员不是沙箱）。`targeted_scraper`（`NativeHttp`）在 Security-1 阶段一律于出网前拒绝，待 Security-2 allowlist 实现后放开。
+- **单一权限门（Security-1，2026-12-30）**：`tentacle_core::permission::PermissionGate` 是唯一权限决策点；stdio、HTTP（`/execute` + `/execute_stream`）、gRPC（`ExecuteTool` + `ExecuteToolStream`）、MCP `tools/call`、`RuntimeLoader`、`PluginLoader`、内置工具与沙箱库入口全部调用它。受支持路径上，无强制点的声明在副作用前具名拒绝；空权限纯计算继续允许。非法权限条目与空名 manifest 在加载/注册时拒绝；`PermissionDenied` 映射为 HTTP 403 JSON `code=PERMISSION_DENIED`、gRPC `Code::PermissionDenied`、MCP JSON-RPC error `-32003`（`data.code=PERMISSION_DENIED`）、stdio `permission denied:`。
+- **能力真实强制（Security-2，2026-12-30，ADR-0005 Active）**：受支持路径真实强制声明的能力：(1) `NativeHttp`（`targeted_scraper`）要求非空且合法的 `permissions.network` allowlist（精确 DNS 名、后缀至少两段的 `*.suffix`、IPv4/IPv6 字面量；拒绝 scheme/path/port/userinfo/`*`），任何请求前预校验全部 URL，禁用环境代理，解析前复核 allowlist 并过滤 DNS 结果（普通 hostname 仅公网全局单播；`localhost`/`*.localhost` 显式条目仅 loopback；私有地址只能由显式 IP 字面量条目直连——阻断 DNS rebinding），最多 5 跳同源重定向且逐跳校验；错误具名 `PermissionDenied`；NativeHttp 上的 `filesystem`/`execute`/资源仍拒绝。(2) WASM `filesystem` 条目校验（绝对路径、无 `..`/控制字符），preopen 根 canonicalize 并拒绝不存在/非目录/symlink；guest `path_open` 的 `..`/绝对路径/symlink/悬空链接逃逸被阻断；非 WASM `filesystem` 仍拒绝。(3) WASM/JS 的 `max_memory_mb` 与 `max_cpu_time_ms` 由运行时真实封顶（WASM StoreLimits + epoch deadline；QuickJS 任务级堆限制 + 协变中断并区分 CPU/timeout 原因），超限具名 `resource_limit_exceeded[resource=memory limit_mb=...]` / `[resource=cpu_time limit_ms=...]`（`ExecutionFailed`），失败后后续调用可恢复；0/溢出等非法声明加载期具名拒绝；Library/未支持字段继续拒绝。HTTP unary 与 `/execute_stream` 共用 `execute_authorized`，非权限失败均返回 500 JSON 且具名错误正文一致；`PermissionDenied` 映射保持不变。详见 `docs/decisions/ADR-0005-capability-enforcement-network-filesystem-resources.md`。
+- **信任层边界（ADR-0002 保持不变，ADR-0003 重申）**：信任层成员是操作者静态显式 opt-in；其 manifest `permissions` **不被检查/不强制**（权限门回执显式 `permissions_enforced=false`，且成员不是沙箱）。`targeted_scraper`（`NativeHttp`）仅在合法非空 allowlist 下放开并由受控 HTTP 客户端强制（Security-2）；空/非法声明仍在任何出网前拒绝。
 - **禁止静默回落**：统一 runtime 不可用/加载失败/执行失败均返回具名错误（`runtime_unavailable`、`runtime_load_failed`、`runtime_js_sandbox` 等）并失败结束，不尝试 ProcessTool/Node 兜底；信任层在加载前静态判定，不是 loader 失败后的 fallback。
 - **当前 fixtures 处置**：`calc`/`numbers`/`rate` 已迁移为沙箱 JS（`calc` 为纯 JS 算术，无 `python3` 依赖）；`weather`/`web_search`/`fs-mcp.*` 保持 legacy Node，仍可发现/索引，默认**具名拒绝**（仅显式 `--trust-layer <name>` 才走信任层）。
 - **受控 CLI（CLI-1，2026-12-30，ADR-0004 Active）**：仅操作者显式 `--cli-config <PATH>` 才注册 `trust-layer` `ControlledCliTool`（`route=trust-layer`、`permissions_enforced=false`、`non_sandbox=true`）。**默认完全关闭**：环境变量、manifest、请求参数、loader 失败都不能启用/回落；配置非法或工具名冲突启动期 fail-closed（`exit(1)`），不启动传输服务。约束包括：静态命令 allowlist（program 必须是绝对路径可执行文件，拒绝 shell/代理 basename；argv 只接受整 token 占位符，绝不经 shell）、结构化请求 `{"command":"<alias>","args":{...}}`（`cwd`/`env`/`shell` 等未知字段或非法 argv 在 spawn 前具名拒绝）、子进程 cwd 固定配置的 `workspace_root` 且 `path_params` 拒绝逃逸/符号链接、`env_clear` 后仅 `env_allowlist`、超时与 stdout+stderr 合计输出上限、结构化 `ToolOutput`（exit_code/stdout/stderr/duration/trust-layer 标记）、每次调用 stderr 单行 JSON 审计（`[controlled-cli] audit ...`，敏感参数名脱敏、不记录 env 值）。它**不是沙箱**、**不强制 manifest permissions**；不宣称完成 SD-03/SD-05。
-- **SD-03 / SD-05 仍 OPEN**：Security-1（SD-03 选项 C Phase 1）只关闭单一权限门/默认拒绝/传输一致性这一刀；完整 `network` allowlist、资源配额硬接线与 WASM 文件系统路径硬化（Security-2）、Critical 共识与 Tuck 调用方认证（SD-05）均未实现。CLI-1 只交付 trust-layer 受控 CLI（已验收，ADR-0004 Active），不等于 Security-2/SD-05。信任层不强制这些声明；`fs-mcp.*` 仍声明 `execute:false`/只读文件系统，其旧 Node 桥只有显式信任时才运行。
-- 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md`、`docs/decisions/ADR-0003-permission-gate-default-deny-and-trust-layer-boundary.md`、`docs/decisions/ADR-0004-controlled-cli-trust-layer-boundary.md` 与 `docs/spec/safety.md`。
+- **SD-03 / SD-05 仍 OPEN**：Security-1 关闭单一权限门/默认拒绝/传输一致性；Security-2（ADR-0005 Active）关闭受支持路径的 network/filesystem/resources 强制子集（NativeHttp allowlist、WASM preopen 硬化、WASM/JS 内存/CPU 上限），但 SD-03 **未全部关闭**，Critical 共识与 Tuck 调用方认证（SD-05）未实现。本单不是 OS 沙箱；trust-layer（含 CLI-1 受控 CLI，ADR-0004 Active）仍不强制 `permissions` 且明确不是沙箱。Security-1/2 E2E 只用本地临时目录/回环端口与合成数据，不触真实凭据/公网。
+- 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md`、`docs/decisions/ADR-0003-permission-gate-default-deny-and-trust-layer-boundary.md`、`docs/decisions/ADR-0004-controlled-cli-trust-layer-boundary.md`、`docs/decisions/ADR-0005-capability-enforcement-network-filesystem-resources.md` 与 `docs/spec/safety.md`。
 
 ## 生态对齐链
 

@@ -230,10 +230,15 @@ async fn execute_stream(
             Sse::new(sse_stream).into_response()
         }
         Err(ToolError::PermissionDenied(detail)) => permission_denied_response(&detail),
-        Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Sse::new(stream::empty::<Result<Event, Infallible>>()).into_response(),
-        ).into_response(),
+        Err(e) => {
+            // 与 unary 入口一致：非权限失败（含资源超限具名标记）返回 500 + 具名错误正文，
+            // 不返回空 SSE，避免 stream 客户端丢失失败原因。
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
     }
 }
 

@@ -740,8 +740,6 @@ mod tests {
             ("js_net", serde_json::json!({"network": ["example.com"]}), "unsupported_permission[network]"),
             ("js_fs", serde_json::json!({"filesystem": ["read:/tmp/example"]}), "unsupported_permission[filesystem]"),
             ("js_exec", serde_json::json!({"execute": true}), "unsupported_permission[execute]"),
-            ("js_mem", serde_json::json!({"max_memory_mb": 32}), "unsupported_permission[resources]"),
-            ("js_cpu", serde_json::json!({"max_cpu_time_ms": 1000}), "unsupported_permission[resources]"),
         ];
         for (name, permissions, marker) in cases {
             let dir = tempdir().unwrap();
@@ -771,6 +769,110 @@ mod tests {
             assert!(msg.contains("permission_denied"), "{name}: {msg}");
             assert!(msg.contains(marker), "{name}: {msg}");
             assert!(!msg.contains("ran"), "{name}: {msg}");
+        }
+    }
+
+    #[test]
+    fn sandbox_js_resource_permissions_run_and_enforce_named_limits() {
+        // 1) JS 合法资源声明进入 unified runtime，并真实封顶内存
+        let dir = tempdir().unwrap();
+        write_plugin_with_extra(
+            dir.path(),
+            "js_mem_limit",
+            "js_mem_limit.js",
+            "let a = []; for (let i = 0; i < 100000; i++) a.push(new Array(100).fill('x')); a.length",
+            serde_json::json!({"permissions": {"max_memory_mb": 1}}),
+        );
+        // 2) JS 合法 CPU 时间声明进入 unified runtime，并真实中断无限循环
+        write_plugin_with_extra(
+            dir.path(),
+            "js_cpu_limit",
+            "js_cpu_limit.js",
+            "while (true) {}",
+            serde_json::json!({"permissions": {"max_cpu_time_ms": 80}}),
+        );
+        // 3) 合法资源声明下普通 JS 正常成功
+        write_plugin_with_extra(
+            dir.path(),
+            "js_res_ok",
+            "js_res_ok.js",
+            "JSON.stringify({ok: true})",
+            serde_json::json!({"permissions": {"max_memory_mb": 8, "max_cpu_time_ms": 1000}}),
+        );
+        let loader = RuntimeLoader::new(dir.path())
+            .with_js_sandbox(Arc::new(JsSandbox::default()));
+        let mut registry = ToolRegistry::with_plugin_dir(dir.path());
+        let report = loader.load_all(&mut registry).unwrap();
+        for name in ["js_mem_limit", "js_cpu_limit", "js_res_ok"] {
+            let entry = report.entries.iter().find(|e| e.tool == name).unwrap();
+            assert_eq!(
+                entry.route,
+                RuntimeRoute::UnifiedRuntime("js-sandbox"),
+                "{name}: {}",
+                entry.detail
+            );
+        }
+
+        let mem_err = registry
+            .get_tool("js_mem_limit")
+            .unwrap()
+            .execute(req("js_mem_limit", serde_json::json!({})))
+            .unwrap_err();
+        assert!(matches!(mem_err, ToolError::ExecutionFailed(_)), "{mem_err}");
+        assert!(
+            mem_err
+                .to_string()
+                .contains("resource_limit_exceeded[resource=memory limit_mb=1]"),
+            "{mem_err}"
+        );
+
+        let cpu_err = registry
+            .get_tool("js_cpu_limit")
+            .unwrap()
+            .execute(req("js_cpu_limit", serde_json::json!({})))
+            .unwrap_err();
+        assert!(matches!(cpu_err, ToolError::ExecutionFailed(_)), "{cpu_err}");
+        assert!(
+            cpu_err
+                .to_string()
+                .contains("resource_limit_exceeded[resource=cpu_time limit_ms=80]"),
+            "{cpu_err}"
+        );
+
+        let ok_out = registry
+            .get_tool("js_res_ok")
+            .unwrap()
+            .execute(req("js_res_ok", serde_json::json!({})))
+            .unwrap();
+        assert!(ok_out.ok);
+        assert_eq!(ok_out.data.unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn sandbox_invalid_resource_declarations_are_named_reject_at_load() {
+        for (name, permissions) in [
+            ("zero_mem", serde_json::json!({"max_memory_mb": 0})),
+            ("zero_cpu", serde_json::json!({"max_cpu_time_ms": 0})),
+        ] {
+            let dir = tempdir().unwrap();
+            write_plugin_with_extra(
+                dir.path(),
+                name,
+                &format!("{name}.js"),
+                "JSON.stringify({ran: true})",
+                serde_json::json!({"permissions": permissions}),
+            );
+            let loader = RuntimeLoader::new(dir.path())
+                .with_js_sandbox(Arc::new(JsSandbox::default()));
+            let mut registry = ToolRegistry::with_plugin_dir(dir.path());
+            let report = loader.load_all(&mut registry).unwrap();
+            let entry = report.entries.iter().find(|e| e.tool == name).unwrap();
+            assert_eq!(entry.route, RuntimeRoute::NamedReject, "{name}");
+            assert!(
+                entry.detail.contains("invalid_permission_declaration[resources]"),
+                "{name}: {}",
+                entry.detail
+            );
         }
     }
 
@@ -855,6 +957,60 @@ mod tests {
             .execute(req("wasm_net", serde_json::json!({})))
             .unwrap_err();
         assert!(matches!(err, ToolError::PermissionDenied(_)));
+
+        // WASM 合法资源声明进入 unified runtime，并真实执行
+        write_plugin_with_extra(
+            dir.path(),
+            "wasm_res",
+            "wasm_res.wasm",
+            SIMPLE_WAT,
+            serde_json::json!({"permissions": {
+                "max_memory_mb": 1,
+                "max_cpu_time_ms": 500
+            }}),
+        );
+        // 非法 filesystem（相对路径）与非法资源（0）在加载阶段具名拒绝
+        write_plugin_with_extra(
+            dir.path(),
+            "wasm_bad_fs",
+            "wasm_bad_fs.wasm",
+            SIMPLE_WAT,
+            serde_json::json!({"permissions": {"filesystem": ["relative/path"]}}),
+        );
+        write_plugin_with_extra(
+            dir.path(),
+            "wasm_bad_res",
+            "wasm_bad_res.wasm",
+            SIMPLE_WAT,
+            serde_json::json!({"permissions": {"max_memory_mb": 0}}),
+        );
+        let sandbox = Arc::new(WasmSandbox::new().unwrap());
+        let loader = RuntimeLoader::new(dir.path()).with_wasm_sandbox(sandbox);
+        let mut registry = ToolRegistry::with_plugin_dir(dir.path());
+        let report = loader.load_all(&mut registry).unwrap();
+        let res_entry = report.entries.iter().find(|e| e.tool == "wasm_res").unwrap();
+        assert_eq!(
+            res_entry.route,
+            RuntimeRoute::UnifiedRuntime("wasm"),
+            "{}",
+            res_entry.detail
+        );
+        let out = registry
+            .get_tool("wasm_res")
+            .unwrap()
+            .execute(req("wasm_res", serde_json::json!({})))
+            .unwrap();
+        assert!(out.ok);
+        assert_eq!(out.data.unwrap()["exit_code"], 42);
+
+        for (name, marker) in [
+            ("wasm_bad_fs", "invalid_permission_declaration[filesystem]"),
+            ("wasm_bad_res", "invalid_permission_declaration[resources]"),
+        ] {
+            let entry = report.entries.iter().find(|e| e.tool == name).unwrap();
+            assert_eq!(entry.route, RuntimeRoute::NamedReject, "{name}");
+            assert!(entry.detail.contains(marker), "{name}: {}", entry.detail);
+        }
     }
 
     #[test]

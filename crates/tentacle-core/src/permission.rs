@@ -11,11 +11,13 @@
 //! - `trust-layer`：仅显式 opt-in；不强制 manifest `permissions`、不是沙箱；
 //! - `named-reject`：不支持/未授权/无法强制 → 不执行。
 //!
-//! 注意：本模块不实现完整 network allowlist、资源配额硬接线（Security-2）或
-//! Critical 共识/调用方认证（SD-05，仍 OPEN）。
+//! Security-2 起：NativeHttp 的 network allowlist、WASM filesystem preopen 语法/路径约束、
+//! WASM/JS 的 max_memory_mb/max_cpu_time_ms 资源声明已接入真实强制点；未接入的能力仍具名拒绝。
+//! Critical 共识/调用方认证（SD-05）仍 OPEN。
 
 use crate::error::ToolError;
 use crate::manifest::Manifest;
+use crate::network::NetworkPolicy;
 use crate::tool::{ExecutionRequest, OutputChunk, Tool, ToolOutput};
 
 /// 统一 runtime 的内部类型（用于区分各运行时能强制的宿主能力）。
@@ -46,7 +48,7 @@ pub enum ExecutionSurface {
     UnifiedRuntime(UnifiedRuntimeKind),
     /// 显式信任层：不受 manifest `permissions` 强制（不是沙箱）。
     TrustLayer,
-    /// 进程内 HTTP 出网工具（targeted_scraper）；Security-2 前无可核网络强制点。
+    /// 进程内 HTTP 出网工具（targeted_scraper）；Security-2 起按 network allowlist 强制。
     NativeHttp,
     /// 具名拒绝占位工具：自身返回既有的具名拒绝错误，不执行任何副作用。
     NamedReject,
@@ -139,13 +141,52 @@ impl PermissionGate {
                 "named_reject[tool={}]: named-reject 层不执行任何能力；无副作用拒绝",
                 manifest.name
             ))),
-            ExecutionSurface::NativeHttp => Err(ToolError::PermissionDenied(format!(
-                "network_enforcement_unavailable[tool={}]: targeted_scraper network allowlist \
-                 尚未实现（Security-2 / SD-03）；拒绝在参数解析与出网之前",
-                manifest.name
-            ))),
+            ExecutionSurface::NativeHttp => Self::authorize_native_http(manifest),
             ExecutionSurface::UnifiedRuntime(kind) => Self::authorize_unified(manifest, kind),
         }
+    }
+
+    fn authorize_native_http(manifest: &Manifest) -> Result<PermissionReceipt, ToolError> {
+        let p = &manifest.permissions;
+        let deny = |reason: String| {
+            ToolError::PermissionDenied(format!(
+                "permission_denied[tool={} layer=native-http]: {}",
+                manifest.name, reason
+            ))
+        };
+        let policy = NetworkPolicy::from_entries(&p.network).map_err(|reason| {
+            deny(format!("invalid_permission_declaration[network]: {reason}"))
+        })?;
+        if policy.is_empty() {
+            return Err(deny(
+                "network_allowlist_required: permissions.network 未声明或为空；                 NativeHttp 未获允许出网，拒绝在参数解析与出网之前"
+                    .to_string(),
+            ));
+        }
+        if !p.filesystem.is_empty() {
+            return Err(deny(
+                "unsupported_permission[filesystem]: NativeHttp 未强制文件系统声明；                 拒绝而不是假装生效"
+                    .to_string(),
+            ));
+        }
+        if p.execute {
+            return Err(deny(
+                "unsupported_permission[execute]: NativeHttp 不提供受控子进程能力".to_string(),
+            ));
+        }
+        if p.max_memory_mb.is_some() || p.max_cpu_time_ms.is_some() {
+            return Err(deny(
+                "unsupported_permission[resources]: NativeHttp 未接入内存/CPU 配额强制；                 拒绝而非宣称已限制"
+                    .to_string(),
+            ));
+        }
+        Ok(PermissionReceipt {
+            tool: manifest.name.clone(),
+            surface: ExecutionSurface::NativeHttp,
+            permissions_enforced: true,
+            boundary: "native-http: permissions enforced (network allowlist via exact host/wildcard/                       IP literal entries; DNS result filtering; per-hop same-origin redirect                        validation; proxy disabled; no filesystem/process/resource claims)"
+                .to_string(),
+        })
     }
 
     /// 仅供沙箱库直接调用时做能力面裁定（保留历史 `Manifest::default()` 纯计算用法，
@@ -165,8 +206,8 @@ impl PermissionGate {
         let p = &manifest.permissions;
         let boundary_suffix = format!("runtime={}", kind.label());
 
-        // 1) network：本单不实现 allowlist 强制；任何非空声明都具名拒绝，不降级为 advisory。
-        validate_network_entries(&p.network).map_err(|reason| {
+        // 1) network：WASM/JS/Library 仍无真实网络强制点；任何非空声明都具名拒绝（不扩面）。
+        NetworkPolicy::from_entries(&p.network).map_err(|reason| {
             Self::deny(
                 manifest,
                 kind,
@@ -177,13 +218,13 @@ impl PermissionGate {
             return Err(Self::deny(
                 manifest,
                 kind,
-                "unsupported_permission[network]: network allowlist 尚未实现（Security-2）；\
-                 受支持路径默认拒绝，不把未强制声明当作允许"
+                "unsupported_permission[network]: 该 unified runtime 没有真实网络强制点；                 受支持路径默认拒绝，不把未强制声明当作允许"
                     .to_string(),
             ));
         }
 
-        // 2) filesystem：仅 WASM 有 preopen 强制点；其它受支持路径无法强制则拒绝。
+        // 2) filesystem：仅 WASM 有 preopen 强制点（条目必须绝对路径、无 ..、无控制字符）；
+        //    其它受支持路径无法强制则拒绝。
         match kind {
             UnifiedRuntimeKind::Wasm => {
                 validate_filesystem_entries(&p.filesystem).map_err(|reason| {
@@ -218,26 +259,49 @@ impl PermissionGate {
             ));
         }
 
-        // 4) resources：本单未把 manifest 资源声明接入强制点；非空声明具名拒绝。
-        if p.max_memory_mb.is_some() || p.max_cpu_time_ms.is_some() {
-            return Err(Self::deny(
-                manifest,
-                kind,
-                "unsupported_permission[resources]: max_memory_mb/max_cpu_time_ms \
-                 尚未接入强制点（Security-2）；拒绝而非宣称已限制"
-                    .to_string(),
-            ));
+        // 4) resources：WASM/JS 运行时已接入真实内存/CPU 封顶；
+        //    Library 没有受约束运行时，资源声明继续拒绝。
+        let has_resources = p.max_memory_mb.is_some() || p.max_cpu_time_ms.is_some();
+        match kind {
+            UnifiedRuntimeKind::Wasm | UnifiedRuntimeKind::JsSandbox => {
+                validate_resource_declarations(&p.max_memory_mb, &p.max_cpu_time_ms).map_err(
+                    |reason| {
+                        Self::deny(
+                            manifest,
+                            kind,
+                            format!("invalid_permission_declaration[resources]: {reason}"),
+                        )
+                    },
+                )?;
+            }
+            UnifiedRuntimeKind::Library => {
+                if has_resources {
+                    return Err(Self::deny(
+                        manifest,
+                        kind,
+                        "unsupported_permission[resources]: Library 工具没有受约束运行时，                         不强制 max_memory_mb/max_cpu_time_ms；拒绝而非宣称已限制"
+                            .to_string(),
+                    ));
+                }
+            }
         }
 
-        let boundary = if kind == UnifiedRuntimeKind::Wasm && !p.filesystem.is_empty() {
-            format!(
-                "unified-runtime {boundary_suffix}: permissions enforced \
-                 (filesystem preopen via WASI; no network/process/resource claims)"
-            )
-        } else {
+        let mut enforced_parts: Vec<&str> = Vec::new();
+        if kind == UnifiedRuntimeKind::Wasm && !p.filesystem.is_empty() {
+            enforced_parts.push("filesystem preopen via WASI");
+        }
+        if has_resources {
+            enforced_parts.push("resource limits: memory + cpu_time inside runtime");
+        }
+        let boundary = if enforced_parts.is_empty() {
             format!(
                 "unified-runtime {boundary_suffix}: permissions enforced \
                  (pure computation; no host capability claimed)"
+            )
+        } else {
+            format!(
+                "unified-runtime {boundary_suffix}: permissions enforced ({})",
+                enforced_parts.join("; ")
             )
         };
         Ok(PermissionReceipt {
@@ -256,20 +320,6 @@ impl PermissionGate {
             reason
         ))
     }
-}
-
-fn validate_network_entries(entries: &[String]) -> Result<(), String> {
-    for entry in entries {
-        if entry.trim().is_empty() {
-            return Err("network entry must not be empty".to_string());
-        }
-        if entry.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return Err(format!(
-                "network entry contains whitespace/control characters: {entry:?}"
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn validate_filesystem_entries(entries: &[String]) -> Result<(), String> {
@@ -306,6 +356,41 @@ fn validate_filesystem_entries(entries: &[String]) -> Result<(), String> {
                     "unknown filesystem permission prefix '{prefix}:' in {entry:?}"
                 ));
             }
+        }
+        let p = std::path::Path::new(path);
+        if !p.is_absolute() {
+            return Err(format!(
+                "filesystem preopen path must be absolute: {path:?}"
+            ));
+        }
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "filesystem preopen path must not contain '..': {path:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_resource_declarations(
+    max_memory_mb: &Option<u32>,
+    max_cpu_time_ms: &Option<u32>,
+) -> Result<(), String> {
+    if let Some(mb) = max_memory_mb {
+        if *mb == 0 {
+            return Err("max_memory_mb must be >= 1".to_string());
+        }
+        let mb_usize = usize::try_from(*mb)
+            .map_err(|_| "max_memory_mb does not fit usize".to_string())?;
+        mb_usize
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| "max_memory_mb overflows byte limit on this platform".to_string())?;
+    }
+    if let Some(ms) = max_cpu_time_ms {
+        if *ms == 0 {
+            return Err("max_cpu_time_ms must be >= 1".to_string());
         }
     }
     Ok(())
@@ -507,6 +592,26 @@ mod tests {
                 .contains("invalid_permission_declaration[filesystem]"),
             "{err}"
         );
+
+        for bad_path in ["relative/path", "read:../escape", "read:/tmp/a/../b"] {
+            let bad_fs = manifest_with(
+                "bad_fs_path",
+                Permission {
+                    filesystem: vec![bad_path.to_string()],
+                    ..Default::default()
+                },
+            );
+            let err = PermissionGate::authorize(
+                &bad_fs,
+                ExecutionSurface::UnifiedRuntime(UnifiedRuntimeKind::Wasm),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("invalid_permission_declaration[filesystem]"),
+                "{bad_path}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -526,37 +631,83 @@ mod tests {
         assert!(receipt.permissions_enforced);
         assert!(receipt.boundary.contains("filesystem preopen"));
 
+        let execute_denied = manifest_with(
+            "wasm_bad",
+            Permission {
+                execute: true,
+                ..Default::default()
+            },
+        );
+        let err = PermissionGate::authorize(
+            &execute_denied,
+            ExecutionSurface::UnifiedRuntime(UnifiedRuntimeKind::Wasm),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ToolError::PermissionDenied(_)));
+        assert!(
+            err.to_string().contains("unsupported_permission[execute]"),
+            "{err}"
+        );
+
+        // Security-2：合法正数资源声明由 WASM 运行时真实封顶，门放行并标明强制。
         for (perm, marker) in [
-            (
-                Permission {
-                    execute: true,
-                    ..Default::default()
-                },
-                "unsupported_permission[execute]",
-            ),
             (
                 Permission {
                     max_memory_mb: Some(64),
                     ..Default::default()
                 },
-                "unsupported_permission[resources]",
+                "memory",
             ),
             (
                 Permission {
                     max_cpu_time_ms: Some(1000),
                     ..Default::default()
                 },
-                "unsupported_permission[resources]",
+                "cpu_time",
+            ),
+            (
+                Permission {
+                    max_memory_mb: Some(16),
+                    max_cpu_time_ms: Some(200),
+                    ..Default::default()
+                },
+                "resource limits",
             ),
         ] {
-            let m = manifest_with("wasm_bad", perm);
+            let m = manifest_with("wasm_res", perm);
+            let receipt = PermissionGate::authorize(
+                &m,
+                ExecutionSurface::UnifiedRuntime(UnifiedRuntimeKind::Wasm),
+            )
+            .expect("WASM resources are enforced in runtime");
+            assert!(receipt.permissions_enforced);
+            assert!(receipt.boundary.contains("resource limits"), "{}", receipt.boundary);
+            assert!(receipt.boundary.contains(marker), "{}", receipt.boundary);
+        }
+
+        // 0 声明非法，必须拒绝而不是当作无限制/已强制
+        for perm in [
+            Permission {
+                max_memory_mb: Some(0),
+                ..Default::default()
+            },
+            Permission {
+                max_cpu_time_ms: Some(0),
+                ..Default::default()
+            },
+        ] {
+            let m = manifest_with("wasm_zero_res", perm);
             let err = PermissionGate::authorize(
                 &m,
                 ExecutionSurface::UnifiedRuntime(UnifiedRuntimeKind::Wasm),
             )
             .unwrap_err();
             assert!(matches!(err, ToolError::PermissionDenied(_)));
-            assert!(err.to_string().contains(marker), "{err}");
+            assert!(
+                err.to_string()
+                    .contains("invalid_permission_declaration[resources]"),
+                "{err}"
+            );
         }
     }
 
@@ -571,14 +722,6 @@ mod tests {
                 execute: true,
                 ..Default::default()
             },
-            Permission {
-                max_memory_mb: Some(1),
-                ..Default::default()
-            },
-            Permission {
-                max_cpu_time_ms: Some(1),
-                ..Default::default()
-            },
         ] {
             for kind in [UnifiedRuntimeKind::JsSandbox, UnifiedRuntimeKind::Library] {
                 let m = manifest_with("limited", perm.clone());
@@ -587,6 +730,65 @@ mod tests {
                 assert!(matches!(err, ToolError::PermissionDenied(_)));
                 assert!(err.to_string().contains("unsupported_permission"), "{err}");
             }
+        }
+    }
+
+    #[test]
+    fn js_resources_are_enforced_but_library_resources_remain_denied() {
+        for perm in [
+            Permission {
+                max_memory_mb: Some(16),
+                ..Default::default()
+            },
+            Permission {
+                max_cpu_time_ms: Some(200),
+                ..Default::default()
+            },
+        ] {
+            let m = manifest_with("js_res", perm.clone());
+            let receipt = PermissionGate::authorize(
+                &m,
+                ExecutionSurface::UnifiedRuntime(UnifiedRuntimeKind::JsSandbox),
+            )
+            .expect("JS runtime enforces resource limits");
+            assert!(receipt.permissions_enforced);
+            assert!(receipt.boundary.contains("resource limits"), "{}", receipt.boundary);
+
+            let m = manifest_with("lib_res", perm.clone());
+            let err = PermissionGate::authorize(
+                &m,
+                ExecutionSurface::UnifiedRuntime(UnifiedRuntimeKind::Library),
+            )
+            .unwrap_err();
+            assert!(matches!(err, ToolError::PermissionDenied(_)));
+            assert!(
+                err.to_string().contains("unsupported_permission[resources]"),
+                "{err}"
+            );
+        }
+
+        for perm in [
+            Permission {
+                max_memory_mb: Some(0),
+                ..Default::default()
+            },
+            Permission {
+                max_cpu_time_ms: Some(0),
+                ..Default::default()
+            },
+        ] {
+            let m = manifest_with("js_zero_res", perm);
+            let err = PermissionGate::authorize(
+                &m,
+                ExecutionSurface::UnifiedRuntime(UnifiedRuntimeKind::JsSandbox),
+            )
+            .unwrap_err();
+            assert!(matches!(err, ToolError::PermissionDenied(_)));
+            assert!(
+                err.to_string()
+                    .contains("invalid_permission_declaration[resources]"),
+                "{err}"
+            );
         }
     }
 
@@ -610,14 +812,76 @@ mod tests {
     }
 
     #[test]
-    fn native_http_is_denied_before_any_network_side_effect() {
-        let m = manifest_with("targeted_scraper", Permission::default());
-        let err = PermissionGate::authorize(&m, ExecutionSurface::NativeHttp).unwrap_err();
+    fn native_http_requires_allowlist_and_rejects_unenforced_claims() {
+        let empty = manifest_with("targeted_scraper", Permission::default());
+        let err = PermissionGate::authorize(&empty, ExecutionSurface::NativeHttp).unwrap_err();
         assert!(matches!(err, ToolError::PermissionDenied(_)));
         assert!(
-            err.to_string().contains("network_enforcement_unavailable"),
+            err.to_string().contains("network_allowlist_required"),
             "{err}"
         );
+
+        let allowed = manifest_with(
+            "targeted_scraper",
+            Permission {
+                network: vec![
+                    "example.com".into(),
+                    "*.api.example.com".into(),
+                    "127.0.0.1".into(),
+                ],
+                ..Default::default()
+            },
+        );
+        let receipt = PermissionGate::authorize(&allowed, ExecutionSurface::NativeHttp)
+            .expect("valid non-empty allowlist is enforced by NativeHttp");
+        assert!(receipt.permissions_enforced);
+        assert!(receipt.boundary.contains("native-http"), "{}", receipt.boundary);
+
+        let invalid = manifest_with(
+            "targeted_scraper",
+            Permission {
+                network: vec!["http://example.com/path".into()],
+                ..Default::default()
+            },
+        );
+        let err = PermissionGate::authorize(&invalid, ExecutionSurface::NativeHttp).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid_permission_declaration[network]"),
+            "{err}"
+        );
+
+        for (perm, marker) in [
+            (
+                Permission {
+                    network: vec!["example.com".into()],
+                    filesystem: vec!["read:/tmp".into()],
+                    ..Default::default()
+                },
+                "unsupported_permission[filesystem]",
+            ),
+            (
+                Permission {
+                    network: vec!["example.com".into()],
+                    execute: true,
+                    ..Default::default()
+                },
+                "unsupported_permission[execute]",
+            ),
+            (
+                Permission {
+                    network: vec!["example.com".into()],
+                    max_memory_mb: Some(8),
+                    ..Default::default()
+                },
+                "unsupported_permission[resources]",
+            ),
+        ] {
+            let m = manifest_with("targeted_scraper", perm);
+            let err = PermissionGate::authorize(&m, ExecutionSurface::NativeHttp).unwrap_err();
+            assert!(matches!(err, ToolError::PermissionDenied(_)));
+            assert!(err.to_string().contains(marker), "{err}");
+        }
     }
 
     #[test]

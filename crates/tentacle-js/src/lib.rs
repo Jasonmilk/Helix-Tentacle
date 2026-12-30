@@ -23,7 +23,7 @@
 
 #![cfg_attr(not(feature = "runtime"), allow(dead_code, unused_imports))]
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
@@ -65,14 +65,69 @@ pub enum JsError {
     PermissionDenied(String),
 }
 
+/// 任务取消原因（区分调用方超时与 manifest max_cpu_time_ms）
+#[cfg(feature = "runtime")]
+const CANCEL_REASON_NONE: u8 = 0;
+#[cfg(feature = "runtime")]
+const CANCEL_REASON_TIMEOUT: u8 = 1;
+#[cfg(feature = "runtime")]
+const CANCEL_REASON_CPU: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JsDeadlineKind {
+    Timeout,
+    CpuTime,
+}
+
+/// 任务级取消信号 + 原因
+#[cfg(feature = "runtime")]
+struct TaskCancellation {
+    cancelled: AtomicBool,
+    reason: AtomicU8,
+}
+
+#[cfg(feature = "runtime")]
+impl TaskCancellation {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            reason: AtomicU8::new(CANCEL_REASON_NONE),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn reason(&self) -> u8 {
+        self.reason.load(Ordering::Acquire)
+    }
+
+    fn mark(&self, kind: JsDeadlineKind) {
+        let code = match kind {
+            JsDeadlineKind::Timeout => CANCEL_REASON_TIMEOUT,
+            JsDeadlineKind::CpuTime => CANCEL_REASON_CPU,
+        };
+        self.reason.store(code, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
 /// 发送给 worker 的任务
 #[cfg(feature = "runtime")]
 struct JsTask {
     code: String,
     params_json: String,
-    timeout_ms: u64,
+    /// 生效的任务内存上限（min(sandbox 默认, manifest max_memory_mb)）；None 表示无限制
+    memory_limit_bytes: Option<usize>,
+    /// manifest 声明的 max_memory_mb（用于具名错误标记）；None 表示未声明
+    max_memory_mb: Option<u32>,
+    /// manifest 声明的 max_cpu_time_ms（用于具名错误标记）；None 表示未声明
+    max_cpu_time_ms: Option<u32>,
+    /// 生效截止时间与来源（manifest cpu 与 timeout 取更紧者）；None 表示无截止
+    deadline: Option<(u64, JsDeadlineKind)>,
     result_tx: mpsc::Sender<Result<JsOutput, JsError>>,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<TaskCancellation>,
 }
 
 /// worker 线程句柄
@@ -141,9 +196,8 @@ impl JsSandbox {
                         Err(_) => return, // Runtime 创建失败，worker 线程退出
                     };
 
-                    if mem_limit > 0 {
-                        runtime.set_memory_limit(mem_limit);
-                    }
+                    // 初始恢复默认上限；每个任务开始前按任务约束重设，避免跨任务残留。
+                    runtime.set_memory_limit(if mem_limit > 0 { mem_limit } else { usize::MAX });
 
                     let context = match Context::full(&runtime) {
                         Ok(ctx) => ctx,
@@ -152,45 +206,71 @@ impl JsSandbox {
 
                     // 循环接收任务
                     while let Ok(task) = task_rx.recv() {
-                        // 重置取消信号
-                        task.cancel.store(false, Ordering::Relaxed);
-    
+                        // 任务开始前设置内存上限：
+                        // min(sandbox 默认, manifest max_memory_mb)；无声明时回到沙箱默认/默认无限制。
+                        match task.memory_limit_bytes {
+                            Some(bytes) if bytes > 0 => runtime.set_memory_limit(bytes),
+                            _ => runtime.set_memory_limit(usize::MAX),
+                        }
+
                         // 更新中断处理器（绑定当前任务的取消信号）
                         let cancel_handler = task.cancel.clone();
                         runtime.set_interrupt_handler(Some(Box::new(move || {
-                            cancel_handler.load(Ordering::Relaxed)
+                            cancel_handler.is_cancelled()
                         })));
-    
-                        // 启动超时定时器线程（分段 sleep + done 标志，任务完成后快速退出）
+
+                        // 启动截止时间定时器线程（分段 sleep + done 标志，任务完成后快速退出）
+                        // 说明：这是运行时内协变中断封顶执行时长（与 timeout 共用同一时钟），
+                        // 不是 OS 级 CPU 时间记账；JS 单线程执行，超时即不可继续运行。
                         let cancel_timeout = task.cancel.clone();
                         let done = Arc::new(AtomicBool::new(false));
                         let done_timeout = done.clone();
-                        let timeout_ms = task.timeout_ms;
-                        let timeout_handle = thread::spawn(move || {
-                            // 分 10ms 小段 sleep，检查 done 标志
-                            let total_ms = timeout_ms;
-                            let step_ms = 10u64;
-                            let mut elapsed_ms = 0u64;
-                            while elapsed_ms < total_ms && !done_timeout.load(Ordering::Relaxed) {
-                                thread::sleep(Duration::from_millis(step_ms));
-                                elapsed_ms += step_ms;
-                            }
-                            // 只有任务未完成时才设置取消信号
-                            if !done_timeout.load(Ordering::Relaxed) {
-                                cancel_timeout.store(true, Ordering::Relaxed);
-                            }
+                        let deadline = task.deadline;
+                        let timer_handle = deadline.map(|(deadline_ms, kind)| {
+                            thread::spawn(move || {
+                                let step_ms = 10u64;
+                                let mut elapsed_ms = 0u64;
+                                while elapsed_ms < deadline_ms
+                                    && !done_timeout.load(Ordering::Relaxed)
+                                {
+                                    let sleep_ms = step_ms.min(deadline_ms - elapsed_ms);
+                                    thread::sleep(Duration::from_millis(sleep_ms));
+                                    elapsed_ms += sleep_ms;
+                                }
+                                if !done_timeout.load(Ordering::Relaxed) {
+                                    cancel_timeout.mark(kind);
+                                }
+                            })
                         });
-    
+
                         // 执行 JS 代码（在闭包内直接通过 result_tx 发送结果）
                         let cancel = task.cancel.clone();
                         let result_tx = task.result_tx.clone();
+                        let max_memory_mb = task.max_memory_mb;
+                        let max_cpu_time_ms = task.max_cpu_time_ms;
                         context.with(|ctx| {
+                            let describe_js_error = |ctx: &rquickjs::Ctx<'_>, err: rquickjs::Error| {
+                                if matches!(err, rquickjs::Error::Exception) {
+                                    let caught = ctx.catch();
+                                    if let Some(s) = caught.as_string() {
+                                        if let Ok(msg) = s.to_string() {
+                                            return format!("{err}: {msg}");
+                                        }
+                                    }
+                                    if let Some(obj) = caught.as_object() {
+                                        if let Ok(msg) = obj.get::<_, String>("message") {
+                                            return format!("{err}: {msg}");
+                                        }
+                                    }
+                                }
+                                err.to_string()
+                            };
                             let eval_result = match ctx.json_parse(task.params_json.as_str()) {
                                 Ok(params) => match ctx.globals().set("__tentacle_params__", params) {
-                                    Ok(()) => ctx.eval::<rquickjs::Value, _>(task.code.as_str()).map_err(|e| e.to_string()),
-                                    Err(e) => Err(e.to_string()),
+                                    Ok(()) => ctx.eval::<rquickjs::Value, _>(task.code.as_str()).map_err(|e| describe_js_error(&ctx, e)),
+                                    Err(e) => Err(describe_js_error(&ctx, e)),
                                 },
-                                Err(e) => Err(e.to_string()),
+                                Err(e) => Err(describe_js_error(&ctx, e)),
                             };
                             match eval_result {
                                 Ok(value) => {
@@ -216,25 +296,50 @@ impl JsSandbox {
                                     let _ = result_tx.send(Ok(JsOutput { value: string }));
                                 }
                                 Err(err_msg) => {
-                                    if cancel.load(Ordering::Relaxed) {
-                                        let _ = result_tx.send(Err(JsError::Timeout));
+                                    if cancel.is_cancelled() {
+                                        match cancel.reason() {
+                                            CANCEL_REASON_CPU => match max_cpu_time_ms {
+                                                Some(limit_ms) => {
+                                                    let _ = result_tx.send(Err(JsError::ResourceLimit(
+                                                        format!("resource_limit_exceeded[resource=cpu_time limit_ms={limit_ms}]"),
+                                                    )));
+                                                }
+                                                None => {
+                                                    let _ = result_tx.send(Err(JsError::Timeout));
+                                                }
+                                            },
+                                            _ => {
+                                                let _ = result_tx.send(Err(JsError::Timeout));
+                                            }
+                                        }
                                     } else if err_msg.contains("memory")
                                         || err_msg.contains("Memory")
                                         || err_msg.contains("out of memory")
                                     {
-                                        let _ = result_tx.send(Err(JsError::MemoryLimit));
+                                        match max_memory_mb {
+                                            Some(mb) => {
+                                                let _ = result_tx.send(Err(JsError::ResourceLimit(
+                                                    format!("resource_limit_exceeded[resource=memory limit_mb={mb}]"),
+                                                )));
+                                            }
+                                            None => {
+                                                let _ = result_tx.send(Err(JsError::MemoryLimit));
+                                            }
+                                        }
                                     } else {
                                         let _ = result_tx.send(Err(JsError::Execute(err_msg)));
                                     }
                                 }
                             }
                         });
-    
-                        // JS 执行完毕，设置 done 标志（让超时定时器线程快速退出）
+
+                        // JS 执行完毕，设置 done 标志（让截止定时器线程快速退出）
                         done.store(true, Ordering::Relaxed);
-    
-                        // 等待超时定时器结束（最多等待 10ms，避免线程泄漏）
-                        let _ = timeout_handle.join();
+
+                        // 等待截止定时器结束（最多约 10ms，避免线程泄漏）
+                        if let Some(handle) = timer_handle {
+                            let _ = handle.join();
+                        }
                     }
     
                     // task_rx 断开（JsSandbox 被 drop），worker 线程退出
@@ -377,18 +482,50 @@ impl JsSandbox {
             let worker_idx = self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len();
             let worker = &self.workers[worker_idx];
 
+            // manifest 资源声明已由 PermissionGate 校验；这里计算任务级生效上限。
+            let max_memory_mb = manifest.permissions.max_memory_mb;
+            let manifest_memory_bytes = max_memory_mb
+                .map(|mb| (mb as usize).saturating_mul(1024 * 1024));
+            let sandbox_default_limit = if self.memory_limit > 0 {
+                Some(self.memory_limit)
+            } else {
+                None
+            };
+            let memory_limit_bytes = match (sandbox_default_limit, manifest_memory_bytes) {
+                (Some(default_limit), Some(manifest_limit)) => {
+                    Some(default_limit.min(manifest_limit))
+                }
+                (Some(default_limit), None) => Some(default_limit),
+                (None, Some(manifest_limit)) => Some(manifest_limit),
+                (None, None) => None,
+            };
+
+            let timeout_limit = if quota.timeout_ms > 0 {
+                Some(quota.timeout_ms)
+            } else {
+                None
+            };
+            let cpu_limit = manifest.permissions.max_cpu_time_ms.map(u64::from);
+            let deadline = match (timeout_limit, cpu_limit) {
+                (Some(timeout), Some(cpu)) if cpu < timeout => {
+                    Some((cpu, JsDeadlineKind::CpuTime))
+                }
+                (Some(timeout), Some(_)) => Some((timeout, JsDeadlineKind::Timeout)),
+                (Some(timeout), None) => Some((timeout, JsDeadlineKind::Timeout)),
+                (None, Some(cpu)) => Some((cpu, JsDeadlineKind::CpuTime)),
+                (None, None) => None,
+            };
+
             // 创建任务
             let (result_tx, result_rx) = mpsc::channel::<Result<JsOutput, JsError>>();
-            let cancel = Arc::new(AtomicBool::new(false));
-            let effective_timeout = if quota.timeout_ms > 0 {
-                quota.timeout_ms
-            } else {
-                u64::MAX
-            };
+            let cancel = Arc::new(TaskCancellation::new());
             let task = JsTask {
                 code: js_code.to_string(),
                 params_json: params_json.to_string(),
-                timeout_ms: effective_timeout,
+                memory_limit_bytes,
+                max_memory_mb,
+                max_cpu_time_ms: manifest.permissions.max_cpu_time_ms,
+                deadline,
                 result_tx,
                 cancel: cancel.clone(),
             };
@@ -396,14 +533,37 @@ impl JsSandbox {
             // 发送任务给 worker
             worker.task_tx.send(task).map_err(|_| JsError::WorkerStopped)?;
 
-            // 等待结果（兜底超时 = timeout_ms + 1s）
-            let result = match result_rx.recv_timeout(Duration::from_millis(effective_timeout + 1000)) {
-                Ok(result) => result,
-                Err(_) => {
-                    // 兜底超时：设置取消信号，返回 Timeout
-                    cancel.store(true, Ordering::Relaxed);
-                    Err(JsError::Timeout)
+            // 等待结果：有截止时间时兜底 = 截止 + 1s；无截止时间时阻塞等待 worker 返回。
+            let deadline_error = |kind: JsDeadlineKind| -> JsError {
+                match kind {
+                    JsDeadlineKind::CpuTime => match manifest.permissions.max_cpu_time_ms {
+                        Some(limit_ms) => JsError::ResourceLimit(format!(
+                            "resource_limit_exceeded[resource=cpu_time limit_ms={limit_ms}]"
+                        )),
+                        None => JsError::Timeout,
+                    },
+                    JsDeadlineKind::Timeout => JsError::Timeout,
                 }
+            };
+            let result = match deadline {
+                Some((deadline_ms, kind)) => {
+                    let fallback = deadline_ms.saturating_add(1000).max(1);
+                    match result_rx.recv_timeout(Duration::from_millis(fallback)) {
+                        Ok(result) => result,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            // 兜底超时：设置取消信号并按截止来源返回具名错误
+                            cancel.mark(kind);
+                            Err(deadline_error(kind))
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err(JsError::WorkerStopped);
+                        }
+                    }
+                }
+                None => match result_rx.recv() {
+                    Ok(result) => result,
+                    Err(_) => return Err(JsError::WorkerStopped),
+                },
             };
 
             // 检查输出大小限制（P5-T2）
@@ -604,6 +764,69 @@ mod tests {
         for handle in handles {
             handle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn test_js_manifest_memory_limit_enforced_named_and_reusable() {
+        let sandbox = JsSandbox::with_workers(50 * 1024 * 1024, 1);
+        let mut manifest = Manifest::default();
+        manifest.permissions.max_memory_mb = Some(1);
+        let code = "let a = []; for (let i = 0; i < 100000; i++) a.push(new Array(100).fill('x')); a.length";
+        let err = sandbox.execute(code, &manifest, 5000).unwrap_err();
+        match &err {
+            JsError::ResourceLimit(msg) => {
+                assert!(
+                    msg.contains("resource_limit_exceeded[resource=memory limit_mb=1]"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected memory ResourceLimit, got {other:?}"),
+        }
+
+        // 同一 worker 复用：无 manifest 限制时回到沙箱默认上限（50MB），可分配超过 1MB 的数组
+        let out = sandbox
+            .execute(
+                "let b = new Array(500000).fill(1); b.length",
+                &Manifest::default(),
+                5000,
+            )
+            .unwrap();
+        assert_eq!(out.value, "500000");
+    }
+
+    #[test]
+    fn test_js_cpu_time_manifest_dominates_timeout_named_and_reusable() {
+        let sandbox = JsSandbox::with_workers(50 * 1024 * 1024, 1);
+        let mut manifest = Manifest::default();
+        manifest.permissions.max_cpu_time_ms = Some(80);
+        let err = sandbox.execute("while(true) {}", &manifest, 5000).unwrap_err();
+        match &err {
+            JsError::ResourceLimit(msg) => {
+                assert!(
+                    msg.contains("resource_limit_exceeded[resource=cpu_time limit_ms=80]"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected cpu_time ResourceLimit, got {other:?}"),
+        }
+
+        // 超时后同一 worker 可复用
+        let out = sandbox
+            .execute("1 + 2", &Manifest::default(), 5000)
+            .unwrap();
+        assert_eq!(out.value, "3");
+
+        // 调用方 timeout 更紧时保持 Timeout 语义
+        let mut manifest = Manifest::default();
+        manifest.permissions.max_cpu_time_ms = Some(5000);
+        let err = sandbox
+            .execute("while(true) {}", &manifest, 80)
+            .unwrap_err();
+        assert!(matches!(err, JsError::Timeout), "{err:?}");
+        let out = sandbox
+            .execute("2 + 3", &Manifest::default(), 5000)
+            .unwrap();
+        assert_eq!(out.value, "5");
     }
 
     #[test]

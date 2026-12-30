@@ -76,6 +76,12 @@ MCP 协议标准的 `tools/call` 请求支持 `_meta` 扩展字段，Tentacle �
 - 每次调用向 stderr 写单行 JSON 审计 `[controlled-cli] audit ...`（allow/deny/error；含 tool/decision/command/argv/cwd/exit_code/duration_ms/route/permissions_enforced/non_sandbox/reason；敏感参数名值脱敏为 `<redacted>`，deny 时 argv 为 null；不写 env 值/完整请求 params/stdout/stderr 内容）。
 - `ControlledCliTool` 的 `execution_surface` 为 `TrustLayer`，执行前经 `PermissionGate` 取得 `permissions_enforced=false` 回执；**不强制 manifest permissions、不是沙箱**。本契约不宣称完成 SD-03/SD-05。
 
+### 1.4 能力强制错误契约（Security-2，ADR-0005 Active）
+
+- **权限声明/目标拒绝**：`ToolError::PermissionDenied`，错误文本保留 `permission_denied[tool=...]` 及具名原因（`network_allowlist_required`、`invalid_permission_declaration[network]`、`unsupported_permission[...]`、`network_policy_denied[host_not_allowed|ip_literal_not_allowed|scheme_not_allowed|credentials_not_allowed|dns_resolved_to_disallowed_address|network_policy_redirect_denied[...]|http_status=403]`）；按 Security-1 四传输映射（HTTP 403 JSON `code=PERMISSION_DENIED`，gRPC `Code::PermissionDenied`，MCP `-32003`，stdio `permission denied:`）。
+- **资源超限**：`ToolError::ExecutionFailed`，错误文本含 `resource_limit_exceeded[resource=memory limit_mb={mb}]` 或 `resource_limit_exceeded[resource=cpu_time limit_ms={ms}]`；非法 0/溢出声明在加载期 `NamedReject`（`invalid_permission_declaration[resources]`，执行时 `PermissionDenied`）。非权限错误传输语义：HTTP `/execute` 与 `/execute_stream` 均为 `500` JSON `{"error":"...具名文本..."}`（stream 不再返回空 SSE）；stdio `{"ok":false,"error":"执行失败: ..."}`；gRPC `Internal` 含 `execution failed: ...`；MCP `tool_error` 含具名文本。
+- **适用边界**：仅 `targeted_scraper` 的 `NativeHttp` allowlist、WASM preopen 文件系统与 WASM/JS `max_memory_mb`/`max_cpu_time_ms`；trust-layer 成员仍不检查/不强制 `permissions`，不是沙箱；不做 OS 沙箱，SD-03 未全部关闭，SD-05 OPEN。
+
 ## 二、凭证标签流转契约（T05，四修正 1）
 
 ### 2.1 请求契约
@@ -166,7 +172,7 @@ Tentacle 的 gRPC 传输层语义与 CI-144（生态血液语言）对齐：
 >
 > CLI-1 受控 CLI 的 allowlist/参数/路径拒绝同样返回 `PermissionDenied` 并复用上述四传输映射；其超时/输出上限/启动失败为 `ExecutionFailed`，按既有非权限错误传输语义。
 >
-> 其它工具错误仍按既有传输语义（HTTP 500、gRPC Internal、MCP `tool_error` result、stdio `执行失败: ...`）。SD-03/SD-05 仍 OPEN；本表不表示 Critical 共识已强制。
+> 其它工具错误仍按既有传输语义（HTTP `/execute` 与 `/execute_stream` 均 500 JSON 且保留 `e.to_string()` 具名文本 [Security-2 起 stream 不再空 SSE]；gRPC Internal 含具名文本；MCP `tool_error` result 含具名文本；stdio `执行失败: ...`）。SD-03 未全部关闭、SD-05 仍 OPEN；本表不表示 Critical 共识已强制。
 
 > **觅食终止**（`LowInformationGain`/`MaxPagesReached`/`ZeroGainStreak`）不视为错误——单步 200 OK + `stop_reason` 元数据；流式正常关闭 SSE 连接。
 

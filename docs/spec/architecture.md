@@ -50,10 +50,11 @@ plugins/
 - `crates/tentacle/src/main.rs` 启动时调用 `tentacle_tools::RuntimeLoader`，一次扫描/校验/注册；stdio、HTTP、gRPC 共享同一个 `ToolRegistry` 与 `Tool` trait 执行路径。
 - 路由：`.wasm` → `WasmTool`/`WasmSandbox`（`route=unified-runtime runtime=wasm`）；沙箱方言 `.js` → `RuntimeJsTool`/`JsSandbox`（`route=unified-runtime runtime=js-sandbox`，参数注入 `__tentacle_params__`）；legacy Node/外部执行体默认注册 `RejectedTool`（`route=named-reject`，错误 `runtime_rejected`），仅显式 `--trust-layer <TOOL>` 才注册 `TrustedProcessTool`（`route=trust-layer`，审计日志可查）。信任层不是 loader 失败后的 fallback。
 - 统一 runtime 不可用/加载失败/执行失败返回具名错误，不回落 ProcessTool/外部进程。
-- **Security-1 单一权限门（2026-12-30）**：`tentacle_core::permission::PermissionGate` 是唯一权限决策点；加载期（`RuntimeLoader`/`PluginLoader`）与执行前（stdio、HTTP `/execute` 与 `/execute_stream`、gRPC `ExecuteTool` 与 `ExecuteToolStream`、MCP `tools/call`、内置工具及 WASM/JS 沙箱库入口）统一先过门。受支持 `unified-runtime` 路径对无强制点的非空能力声明（`network`、`execute:true`、资源上限、非 WASM `filesystem`）与非法/空名 manifest 具名 `PermissionDenied`/跳过；WASM `filesystem` 保留既有 preopen 强制；空权限纯计算允许；`NativeHttp` 在 Security-2 前一律拒绝。拒绝的工具以 `PermissionDeniedTool` 保留索引但不可执行，无副作用。传输层统一映射：HTTP 403（含流式）、gRPC `PermissionDenied`（含流式）、MCP `-32003`、stdio `permission denied:`。
+- **Security-1 单一权限门（2026-12-30）**：`tentacle_core::permission::PermissionGate` 是唯一权限决策点；加载期（`RuntimeLoader`/`PluginLoader`）与执行前（stdio、HTTP `/execute` 与 `/execute_stream`、gRPC `ExecuteTool` 与 `ExecuteToolStream`、MCP `tools/call`、内置工具及 WASM/JS 沙箱库入口）统一先过门。无强制点的非空能力声明与非法/空名 manifest 具名 `PermissionDenied`/跳过；拒绝的工具以 `PermissionDeniedTool` 保留索引但不可执行，无副作用。传输层统一映射：HTTP 403（含流式）、gRPC `PermissionDenied`（含流式）、MCP `-32003`、stdio `permission denied:`。
+- **Security-2 受支持能力真实强制（2026-12-30，ADR-0005 Active）**：`NetworkPolicy` 在 `tentacle-core` 作为 `permissions.network` 语法/判定单一来源；`targeted_scraper`（NativeHttp）要求非空合法 allowlist，执行前重建带策略的受控 `IdentityHttpClient::with_policy`（`.no_proxy()` 禁用环境代理；自定义 DNS resolver 解析前复核并按策略过滤，普通 hostname 仅公网单播、`localhost`/`*.localhost` 仅 loopback、私有地址仅显式 IP 字面量；自定义 redirect 最多 5 跳且逐跳校验仅同源；所有 URL 在任何 send 前预校验；错误具名 `PermissionDenied`）。WASM `prepare_preopen` canonicalize 并拒绝不存在/非目录/symlink 根，guest `path_open` `..`/绝对路径/symlink/悬空逃逸被阻断；非 WASM `filesystem` 仍拒绝。WASM 资源上限用 `StoreLimitsBuilder::memory_size/memories(1).trap_on_grow_failure(true)` + `Store::limiter`，CPU 用 epoch deadline 取 `min(timeout_ms, max_cpu_time_ms)` 并记录来源具名区分 `cpu_time`/`Timeout`；JS worker 任务级设置 `set_memory_limit(min(sandbox 默认, manifest 字节))` 并恢复，CPU 用 10ms 分段定时器 + 协变中断区分 `cpu_time`/`Timeout`；超限均具名 `resource_limit_exceeded[...]`（`ExecutionFailed`）且失败后可复用；0/溢出声明加载期 named-reject。HTTP unary 与 `/execute_stream` 共用 `execute_authorized`，非权限失败均返回 500 JSON 保留具名文本。**不做 OS 沙箱，不改 trust-layer 边界。**
 - **trust-layer 边界**：显式 `--trust-layer` 成员不检查/不强制 `permissions`（回执 `permissions_enforced=false`，日志含 `non_sandbox=true`），不是沙箱也不是 fallback；`.wasm`/沙箱 JS 即便列名也不切层。
 - **受控 CLI（CLI-1，2026-12-30，ADR-0004 Active）**：仅 `--cli-config <PATH>` 显式启用；主二进制在 loader 完成后构造并注册 `ControlledCliTool`（`route=trust-layer`、`execution_surface=TrustLayer`、`permissions_enforced=false`、`non_sandbox=true`）；未传 flag 时完全不构造/注册，不读环境变量/manifest/请求，也不因 loader 失败回落。配置解析/校验/注册失败（含同名冲突）`error!` + `exit(1)`，不启动传输。静态 commands allowlist（program 绝对路径可执行并拒绝 shell/代理 basename；argv 只接受整 token 占位符、绝不经过 shell）、请求仅 `command`+`args`（未知字段/非法 argv/越界 `path_params` 在 spawn 前具名拒绝）、cwd 固定 `workspace_root`、`env_clear`+`env_allowlist`、stdin null、超时 kill 与 stdout+stderr 合计上限、结构化 `ToolOutput`、每调用一行 stderr JSON 审计（敏感参数名脱敏、不记录 env 值）。复用 Security-1 `PermissionGate`；不是沙箱、不强制 manifest permissions、不替代 SD-03/SD-05。
-- 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md`、`docs/decisions/ADR-0003-permission-gate-default-deny-and-trust-layer-boundary.md` 与 `docs/decisions/ADR-0004-controlled-cli-trust-layer-boundary.md`；SD-03 未全部关闭（Security-2 的 network allowlist/配额/路径硬化未做），SD-05（Critical 共识/调用方认证）仍 OPEN；CLI-1 仅交付 trust-layer 受控 CLI（已验收，ADR-0004 Active）。
+- 详见 `docs/decisions/ADR-0002-unified-plugin-runtime-and-trust-layer.md`、`docs/decisions/ADR-0003-permission-gate-default-deny-and-trust-layer-boundary.md`、`docs/decisions/ADR-0004-controlled-cli-trust-layer-boundary.md` 与 `docs/decisions/ADR-0005-capability-enforcement-network-filesystem-resources.md`；SD-03 未全部关闭（Security-2 已验收（ADR-0005 Active），关闭受支持子集；无 OS 沙箱），SD-05（Critical 共识/调用方认证）仍 OPEN；CLI-1 仅交付 trust-layer 受控 CLI（已验收，ADR-0004 Active）。
 
 ### 3.3 渐进式觅食评估器（T07）
 ```rust
@@ -83,7 +84,7 @@ pub struct ForagingEvaluator {
   - 未声明的目录无法访问，越权即拒绝；预打开不存在的目录返回 PreopenDir 错误
   - epoch 递增线程（10ms/次）+ `set_epoch_deadline` → 超时强制终止
   - `WasmSandbox` 可复用：一个实例执行多个模块，独立 Store 内存隔离
-  - **权限边界（Security-1）**：执行前经 `PermissionGate` 能力裁定；空权限纯计算与 `filesystem` preopen 允许（保留 WASI 强制），`network`/`execute:true`/`max_memory_mb`/`max_cpu_time_ms` 声明与非法条目具名拒绝，不假装强制未接线配额。
+  - **权限边界（Security-1 + Security-2）**：执行前经 `PermissionGate` 能力裁定；空权限纯计算、合法 `filesystem` preopen（Security-2 运行时 canonicalize/preopen 根校验）与合法正数 `max_memory_mb`/`max_cpu_time_ms` 允许并由运行时真实封顶（StoreLimits + epoch deadline，具名失败且可复用）；`network`/`execute:true` 与非法条目继续具名拒绝；路径逃逸（`..`/绝对路径/symlink/悬空）被阻断。
 - JS：QuickJS 沙箱（**P3-T2 worker 池已实现**，rquickjs + 固定 worker 池 + 可复用 Runtime/Context + 协变中断）
   - 固定 worker 池：默认大小 = 物理核数（available_parallelism），可配置（with_workers）
   - 可复用 Runtime/Context：每个 worker 线程持有 1 个 Runtime + 1 个 Context，不每次创建
@@ -91,7 +92,7 @@ pub struct ForagingEvaluator {
   - 协变中断：每个任务独立 AtomicBool 取消信号，任务开始时更新中断处理器
   - 内存限制：set_memory_limit（默认 50MB）
   - 危险 API 移除：rquickjs 默认无 require/import/文件/网络
-  - **权限边界（Security-1）**：执行前经 `PermissionGate` 能力裁定；仅允许空权限纯计算，任何 `network`/`filesystem`/`execute:true`/资源上限声明或非法条目录名拒绝（当前 JS 沙箱无对应强制点，不静默放行）
+  - **权限边界（Security-1 + Security-2）**：执行前经 `PermissionGate` 能力裁定；空权限纯计算与合法正数 `max_memory_mb`/`max_cpu_time_ms` 允许并由 worker 任务级堆限制 + 协变中断真实封顶（具名失败、区分 CPU/timeout、worker 可复用）；`network`/`filesystem`/`execute:true` 与非法条目继续具名拒绝。
   - 超时优化：分段 sleep（10ms）+ done 标志，任务完成后定时器线程快速退出（不阻塞 worker）
   - 兜底超时：recv_timeout(timeout_ms + 1s)，防止 worker 卡死
 
@@ -106,7 +107,7 @@ pub struct ForagingEvaluator {
 | 权限声明/非法/空名 manifest（Security-1 已接入） | 受支持路径具名 `PermissionDenied`/扫描跳过，拒绝先于副作用；HTTP 403（含流式）/gRPC PermissionDenied（含流式）/MCP -32003/stdio `permission denied:`；trust-layer 显式 opt-in 例外：不强制 `permissions`、非沙箱 |
 | `--cli-config` 配置非法/注册冲突（CLI-1） | 启动期 `error!` + `exit(1)`，不启动传输服务、不回落/不自动启用；未传 flag 时 CLI 不存在（默认关闭） |
 | 受控 CLI 请求越界/未登记/超时/输出超限（CLI-1） | spawn 前具名 `PermissionDenied`（HTTP 403/gRPC PermissionDenied/MCP -32003/stdio permission denied）；运行期 `ExecutionFailed` 具名 `cli_timeout`/`cli_output_limit_exceeded`/`cli_spawn_failed`；不回落 |
-| 权限声明（未覆盖部分：network allowlist/配额/WASM 路径硬化） | **SD-03 未全部关闭（Security-2 待做）**；`targeted_scraper` 在 Security-2 前一律拒绝 |
+| 权限声明（未覆盖部分：非 NativeHttp 的 network、非 WASM filesystem、未支持字段、OS 级隔离） | **SD-03 未全部关闭**；Security-2（ADR-0005 Active）已强制 `targeted_scraper` allowlist、WASM preopen 硬化与 WASM/JS 资源上限；其余仍具名拒绝；`NetworkPolicy` 错误/资源超限经统一错误文本传播（HTTP unary/stream 500 JSON 保留具名） |
 | Critical 共识 / 调用方认证（设计目标） | **SD-05 OPEN：尚未完成** |
 | Manifest 校验失败 | 拒绝该工具，不影响已注册 |
 

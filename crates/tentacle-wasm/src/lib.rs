@@ -23,7 +23,13 @@ use std::time::Duration;
 use tentacle_core::Manifest;
 
 #[cfg(feature = "runtime")]
-use wasmtime::{Engine, Linker, Module, Store, TypedFunc};
+use wasmtime::{
+    Engine, Linker, Module, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
+};
+#[cfg(feature = "runtime")]
+use wasmtime_wasi::preview1::WasiP1Ctx;
+#[cfg(feature = "runtime")]
+use std::path::{Component, Path, PathBuf};
 
 #[cfg(feature = "runtime")]
 use wasmtime_wasi::{DirPerms, FilePerms, WasiCtxBuilder};
@@ -97,6 +103,146 @@ fn parse_filesystem_perm(entry: &str) -> (String, DirPerms, FilePerms) {
     };
 
     (path, dir_perms, file_perms)
+}
+
+/// 带可观测记忆上限触发的 StoreLimits 包装器
+///
+/// StoreLimits 拒绝 grow 时返回的 wasmtime 错误在调用侧只暴露背栈文本，
+/// 因此用共享标志记录「本次执行确实触发 memory_limit_bytes」这一物理事实，
+/// 用于把 trap 稳定映射为 resource_limit_exceeded[resource=memory]。
+#[cfg(feature = "runtime")]
+struct ManifestResourceLimiter {
+    limits: StoreLimits,
+    memory_limit_bytes: Option<usize>,
+    memory_exceeded: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "runtime")]
+impl ResourceLimiter for ManifestResourceLimiter {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        if let Some(limit) = self.memory_limit_bytes {
+            if desired > limit {
+                self.memory_exceeded.store(true, Ordering::SeqCst);
+            }
+        }
+        self.limits.memory_growing(current, desired, maximum)
+    }
+
+    fn memory_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.limits.memory_grow_failed(error)
+    }
+
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        self.limits.table_growing(current, desired, maximum)
+    }
+
+    fn table_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.limits.table_grow_failed(error)
+    }
+
+    fn instances(&self) -> usize {
+        self.limits.instances()
+    }
+
+    fn tables(&self) -> usize {
+        self.limits.tables()
+    }
+
+    fn memories(&self) -> usize {
+        self.limits.memories()
+    }
+}
+
+/// Store 数据：WASI 上下文 + 可观测资源限制器
+#[cfg(feature = "runtime")]
+struct WasmStoreState {
+    wasi: WasiP1Ctx,
+    limiter: ManifestResourceLimiter,
+}
+
+/// 规范化并校验单个 preopen：
+/// - 绝对路径、无 `..`、无控制字符（PermissionGate 已先校验，这里纵深防御）；
+/// - 拒绝悬空/不存在路径、非目录、preopen 根自身为 symlink；
+/// - 以 `canonicalize` 后的宿主真实路径打开，避免依赖 cwd 或符号链接指向；
+/// - guest 路径使用稳定规范化后的词法绝对路径（去尾斜杠）。
+#[cfg(feature = "runtime")]
+fn prepare_preopen(entry: &str) -> Result<(PathBuf, String, DirPerms, FilePerms), String> {
+    let (path, dir_perms, file_perms) = parse_filesystem_perm(entry);
+    if path.chars().any(|c| c.is_control()) {
+        return Err(format!("{path}: preopen path contains control characters"));
+    }
+    let path_buf = PathBuf::from(&path);
+    if !path_buf.is_absolute() {
+        return Err(format!("{path}: preopen path must be absolute"));
+    }
+    if path_buf
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!("{path}: preopen path must not contain '..'"));
+    }
+    let link_meta = std::fs::symlink_metadata(&path_buf)
+        .map_err(|e| format!("{path}: preopen path unavailable: {e}"))?;
+    if link_meta.file_type().is_symlink() {
+        return Err(format!(
+            "{path}: refusing symlink preopen root（请显式声明规范绝对路径）"
+        ));
+    }
+    let canonical = std::fs::canonicalize(&path_buf)
+        .map_err(|e| format!("{path}: canonicalize preopen failed: {e}"))?;
+    let meta = std::fs::metadata(&canonical)
+        .map_err(|e| format!("{path}: preopen metadata failed: {e}"))?;
+    if !meta.is_dir() {
+        return Err(format!("{path}: preopen path is not a directory"));
+    }
+    let trimmed = path.trim_end_matches('/');
+    let guest_path = if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    if !Path::new(&guest_path).is_absolute() {
+        return Err(format!("{path}: guest preopen path is not absolute"));
+    }
+    Ok((canonical, guest_path, dir_perms, file_perms))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeadlineKind {
+    None,
+    Timeout,
+    CpuTime,
+}
+
+#[cfg(feature = "runtime")]
+fn memory_limit_error(max_memory_mb: u32) -> WasmError {
+    WasmError::ResourceLimit(format!(
+        "resource_limit_exceeded[resource=memory limit_mb={max_memory_mb}]"
+    ))
+}
+
+#[cfg(feature = "runtime")]
+fn cpu_limit_error(max_cpu_time_ms: u32) -> WasmError {
+    WasmError::ResourceLimit(format!(
+        "resource_limit_exceeded[resource=cpu_time limit_ms={max_cpu_time_ms}]"
+    ))
+}
+
+#[cfg(feature = "runtime")]
+fn is_memory_limiter_error(err: &wasmtime::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("forcing trap when growing memory")
+        || msg.contains("forcing a memory growth failure")
 }
 
 /// WASM 沙箱运行时
@@ -253,40 +399,86 @@ impl WasmSandbox {
             wasi_builder.stderr(MemoryOutputPipe::new(4096));
 
             // 3. 配置文件系统权限（按 manifest.permissions.filesystem）
+            //    Security-2：显式 preopen，规范化宿主路径，拒绝不存在/非目录/symlink 根/悬空路径。
             for entry in &manifest.permissions.filesystem {
-                let (path, dir_perms, file_perms) = parse_filesystem_perm(entry);
-                // guest_path：模块内看到的路径（使用 host_path 的 basename 或完整路径）
-                let guest_path = path.clone();
+                let (host_path, guest_path, dir_perms, file_perms) = prepare_preopen(entry)
+                    .map_err(|reason| WasmError::PreopenDir(reason))?;
                 wasi_builder
-                    .preopened_dir(&path, &guest_path, dir_perms, file_perms)
-                    .map_err(|e| WasmError::PreopenDir(format!("{}: {}", path, e)))?;
+                    .preopened_dir(&host_path, &guest_path, dir_perms, file_perms)
+                    .map_err(|e| {
+                        WasmError::PreopenDir(format!("{}: {}", host_path.display(), e))
+                    })?;
             }
 
             let wasi = wasi_builder.build_p1();
 
-            // 4. 创建 Store（data = WasiP1Ctx，独立内存空间）
-            let mut store = Store::new(&self.engine, wasi);
+            // 4. 创建 Store（data = WasmStoreState，含 WASI + StoreLimits，独立内存空间）
+            let max_memory_mb = manifest.permissions.max_memory_mb;
+            let memory_limit_bytes = max_memory_mb
+                .map(|mb| (mb as usize).saturating_mul(1024 * 1024));
+            let limits = match memory_limit_bytes {
+                Some(bytes) => StoreLimitsBuilder::new()
+                    .memory_size(bytes)
+                    // 限制线性内存个数为 1，使单 Store 的线性内存总上限可由 memory_size 封闭；
+                    // 超限在 instantiate/grow 阶段触发 trap，由下方错误分类映射为具名资源超限。
+                    .memories(1)
+                    .trap_on_grow_failure(true)
+                    .build(),
+                None => StoreLimitsBuilder::new().build(),
+            };
+            let memory_exceeded = Arc::new(AtomicBool::new(false));
+            let mut store = Store::new(
+                &self.engine,
+                WasmStoreState {
+                    wasi,
+                    limiter: ManifestResourceLimiter {
+                        limits,
+                        memory_limit_bytes,
+                        memory_exceeded: memory_exceeded.clone(),
+                    },
+                },
+            );
+            store.limiter(|state| &mut state.limiter);
 
             // 5. 设置 epoch_deadline（每 10ms 一个 epoch）
-            //    超时时间取 quota.timeout_ms 和原参数的较小值
-            let effective_timeout = if quota.timeout_ms > 0 {
-                quota.timeout_ms
+            //    Security-2：manifest max_cpu_time_ms 与 timeout_ms 取更紧者，
+            //    并记录到期来源，用于区分 resource_limit_exceeded[cpu_time] 与 Timeout。
+            let timeout_limit = if quota.timeout_ms > 0 {
+                Some(quota.timeout_ms)
             } else {
-                u64::MAX
+                None
             };
-            let epoch_ticks = (effective_timeout / EPOCH_INTERVAL_MS).max(1);
+            let cpu_limit = manifest.permissions.max_cpu_time_ms.map(u64::from);
+            let (deadline_kind, effective_ms) = match (timeout_limit, cpu_limit) {
+                (Some(timeout), Some(cpu)) if cpu < timeout => {
+                    (DeadlineKind::CpuTime, cpu)
+                }
+                (Some(timeout), Some(_)) => (DeadlineKind::Timeout, timeout),
+                (Some(timeout), None) => (DeadlineKind::Timeout, timeout),
+                (None, Some(cpu)) => (DeadlineKind::CpuTime, cpu),
+                (None, None) => (DeadlineKind::None, 0),
+            };
+            let epoch_ticks = match deadline_kind {
+                DeadlineKind::None => u64::MAX / 2,
+                _ => effective_ms.div_ceil(EPOCH_INTERVAL_MS).max(1),
+            };
             store.set_epoch_deadline(epoch_ticks);
 
             // 6. 创建 Linker，添加 WASI preview1 函数
-            //    Store data = WasiP1Ctx，闭包 |s| s 返回 &mut WasiP1Ctx
+            //    Store data = WasmStoreState，闭包取 &mut WasiP1Ctx
             let mut linker = Linker::new(&self.engine);
-            add_to_linker_sync(&mut linker, |s| s)
+            add_to_linker_sync(&mut linker, |s: &mut WasmStoreState| &mut s.wasi)
                 .map_err(|e| WasmError::Instantiate(format!("WASI linker: {}", e)))?;
 
             // 7. 实例化模块
-            let instance = linker
-                .instantiate(&mut store, &module)
-                .map_err(|e| WasmError::Instantiate(e.to_string()))?;
+            let instance = linker.instantiate(&mut store, &module).map_err(|e| {
+                if let Some(mb) = max_memory_mb {
+                    if memory_exceeded.load(Ordering::SeqCst) || is_memory_limiter_error(&e) {
+                        return memory_limit_error(mb);
+                    }
+                }
+                WasmError::Instantiate(e.to_string())
+            })?;
 
             // 8. 获取 `call` 导出函数并执行
             let func: TypedFunc<(), i32> = instance
@@ -294,12 +486,31 @@ impl WasmSandbox {
                 .map_err(|_| WasmError::MissingEntry)?;
 
             let result = func.call(&mut store, ()).map_err(|e| {
-                // epoch_deadline 触发时，wasmtime 返回 Trap
-                if e.downcast_ref::<wasmtime::Trap>().is_some() {
-                    WasmError::Timeout
-                } else {
-                    WasmError::Execute(e.to_string())
+                // 先分类内存限制器 trap（内存增长失败），再分类 epoch 中断，
+                // 其它 wasmtime trap 保持 Execute，不再一律误判为 Timeout。
+                if let Some(mb) = max_memory_mb {
+                    if memory_exceeded.load(Ordering::SeqCst) || is_memory_limiter_error(&e) {
+                        return memory_limit_error(mb);
+                    }
                 }
+                if let Some(trap) = e.downcast_ref::<wasmtime::Trap>() {
+                    if matches!(trap, wasmtime::Trap::Interrupt) {
+                        return match deadline_kind {
+                            DeadlineKind::CpuTime => {
+                                match manifest.permissions.max_cpu_time_ms {
+                                    Some(limit_ms) => cpu_limit_error(limit_ms),
+                                    None => WasmError::Timeout,
+                                }
+                            }
+                            DeadlineKind::Timeout => WasmError::Timeout,
+                            DeadlineKind::None => {
+                                WasmError::Execute("unexpected epoch interrupt".to_string())
+                            }
+                        };
+                    }
+                    return WasmError::Execute(format!("WASM trap: {trap}"));
+                }
+                WasmError::Execute(e.to_string())
             })?;
 
             // 9. 提取 stdout 内容（通过 clone 的 MemoryOutputPipe 引用）
@@ -565,6 +776,280 @@ mod tests {
             Err(WasmError::PreopenDir(_)) => {}
             other => panic!("expected PreopenDir error, got {:?}", other),
         }
+    }
+
+    /// 生成 path_open WAT：path 为待打开路径，follow=true 时使用 SYMLINK_FOLLOW（dirflags=1）
+    fn path_open_wat(path: &str, follow: bool) -> String {
+        let escaped: String = path
+            .as_bytes()
+            .iter()
+            .map(|b| format!("\\{:02x}", b))
+            .collect();
+        let dirflags = if follow { 1 } else { 0 };
+        format!(
+            r#"(module
+  (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "{escaped}")
+  (func (export "call") (result i32)
+    (call $path_open
+      (i32.const 3) (i32.const {dirflags}) (i32.const 0) (i32.const {len})
+      (i32.const 0) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const 100))
+  )
+)"#,
+            escaped = escaped,
+            dirflags = dirflags,
+            len = path.len()
+        )
+    }
+
+    fn unique_temp_base(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "tentacle_wasm_sec2_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ))
+    }
+
+    const MEMORY_GROW_WAT: &str = r#"
+(module
+  (memory (export "memory") 1)
+  (func (export "call") (result i32)
+    (drop (memory.grow (i32.const 40)))
+    i32.const 7
+  )
+)
+"#;
+
+    const MEMORY_TOO_LARGE_INITIAL_WAT: &str = r#"
+(module
+  (memory (export "memory") 32)
+  (func (export "call") (result i32)
+    i32.const 1
+  )
+)
+"#;
+
+    #[test]
+    fn test_wasm_manifest_memory_limit_enforced_for_grow_and_initial_and_sandbox_reusable() {
+        let sandbox = WasmSandbox::new().unwrap();
+        let mut manifest = Manifest::default();
+        manifest.permissions.max_memory_mb = Some(1);
+
+        let err = sandbox
+            .execute(MEMORY_GROW_WAT.as_bytes(), &manifest, 5000)
+            .unwrap_err();
+        match &err {
+            WasmError::ResourceLimit(msg) => {
+                assert!(
+                    msg.contains("resource_limit_exceeded[resource=memory limit_mb=1]"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected memory ResourceLimit, got {other:?}"),
+        }
+
+        let err = sandbox
+            .execute(MEMORY_TOO_LARGE_INITIAL_WAT.as_bytes(), &manifest, 5000)
+            .unwrap_err();
+        match &err {
+            WasmError::ResourceLimit(msg) => {
+                assert!(
+                    msg.contains("resource_limit_exceeded[resource=memory limit_mb=1]"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected initial memory ResourceLimit, got {other:?}"),
+        }
+
+        // 失败后同一沙箱仍可继续执行纯计算模块（无状态残留）
+        let out = sandbox
+            .execute(SIMPLE_WAT.as_bytes(), &Manifest::default(), 5000)
+            .unwrap();
+        assert_eq!(out.exit_code, 42);
+    }
+
+    #[test]
+    fn test_wasm_cpu_time_manifest_dominates_timeout_and_is_named() {
+        let sandbox = WasmSandbox::new().unwrap();
+        let mut manifest = Manifest::default();
+        manifest.permissions.max_cpu_time_ms = Some(80);
+        let err = sandbox
+            .execute(INFINITE_LOOP_WAT.as_bytes(), &manifest, 5000)
+            .unwrap_err();
+        match &err {
+            WasmError::ResourceLimit(msg) => {
+                assert!(
+                    msg.contains("resource_limit_exceeded[resource=cpu_time limit_ms=80]"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected cpu_time ResourceLimit, got {other:?}"),
+        }
+
+        // 调用方 timeout 更紧时保持 Timeout 语义
+        let mut manifest = Manifest::default();
+        manifest.permissions.max_cpu_time_ms = Some(5000);
+        let err = sandbox
+            .execute(INFINITE_LOOP_WAT.as_bytes(), &manifest, 80)
+            .unwrap_err();
+        assert!(matches!(err, WasmError::Timeout), "{err:?}");
+    }
+
+    #[test]
+    fn test_wasm_preopen_rejects_relative_parent_symlink_root_and_non_dir() {
+        let sandbox = WasmSandbox::new().unwrap();
+        let base = unique_temp_base("preopen");
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("test.txt"), "ok").unwrap();
+
+        // 相对路径/.. 在权限门即拒绝（invalid filesystem declaration）
+        for bad in ["relative/path", "read:../escape", "read:/tmp/a/../b"] {
+            let mut manifest = Manifest::default();
+            manifest.permissions.filesystem.push(bad.to_string());
+            let err = sandbox
+                .execute(SIMPLE_WAT.as_bytes(), &manifest, 5000)
+                .unwrap_err();
+            assert!(
+                matches!(err, WasmError::PermissionDenied(_)),
+                "{bad}: {err:?}"
+            );
+        }
+
+        // 非目录 preopen 拒绝
+        let mut manifest = Manifest::default();
+        manifest
+            .permissions
+            .filesystem
+            .push(format!("read:{}", root.join("test.txt").display()));
+        let err = sandbox
+            .execute(SIMPLE_WAT.as_bytes(), &manifest, 5000)
+            .unwrap_err();
+        assert!(
+            matches!(&err, WasmError::PreopenDir(msg) if msg.contains("not a directory")),
+            "{err:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // preopen 根自身是 symlink：拒绝
+            let root_link = base.join("root_link");
+            symlink(&root, &root_link).unwrap();
+            let mut manifest = Manifest::default();
+            manifest
+                .permissions
+                .filesystem
+                .push(format!("read:{}", root_link.display()));
+            let err = sandbox
+                .execute(SIMPLE_WAT.as_bytes(), &manifest, 5000)
+                .unwrap_err();
+            assert!(
+                matches!(&err, WasmError::PreopenDir(msg) if msg.contains("symlink")),
+                "{err:?}"
+            );
+
+            // 悬空 preopen 根（symlink 指向不存在）拒绝
+            let dangling_root = base.join("dangling_root");
+            symlink(base.join("missing"), &dangling_root).unwrap();
+            let mut manifest = Manifest::default();
+            manifest
+                .permissions
+                .filesystem
+                .push(format!("read:{}", dangling_root.display()));
+            let err = sandbox
+                .execute(SIMPLE_WAT.as_bytes(), &manifest, 5000)
+                .unwrap_err();
+            assert!(matches!(err, WasmError::PreopenDir(_)), "{err:?}");
+        }
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn test_wasm_path_open_blocks_dotdot_absolute_and_symlink_escape() {
+        let sandbox = WasmSandbox::new().unwrap();
+        let base = unique_temp_base("escape");
+        let root = base.join("root");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("test.txt"), "inside").unwrap();
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+
+        let mut manifest = Manifest::default();
+        manifest
+            .permissions
+            .filesystem
+            .push(format!("read:{}", root.display()));
+
+        let run = |path: &str, follow: bool| {
+            let wat = path_open_wat(path, follow);
+            sandbox
+                .execute(wat.as_bytes(), &manifest, 5000)
+                .map(|out| out.exit_code)
+        };
+
+        // 正常相对路径允许
+        assert_eq!(run("test.txt", false).unwrap(), 0);
+
+        // .. 逃逸拒绝
+        let errno = run("../outside/secret.txt", false).unwrap();
+        assert_ne!(errno, 0, ".. escape must fail");
+
+        // guest 绝对路径拒绝（包括 preopen 外与宿主绝对路径）
+        let abs_outside = outside.join("secret.txt").to_string_lossy().to_string();
+        assert_ne!(
+            run(&abs_outside, false).unwrap(),
+            0,
+            "absolute outside path must fail"
+        );
+        let abs_inside = root.join("test.txt").to_string_lossy().to_string();
+        assert_ne!(
+            run(&abs_inside, false).unwrap(),
+            0,
+            "absolute guest path must fail (WASI path_open only relative to dirfd)"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // 预打开目录内的 symlink 指向外部文件：跟随 symlink 必须拒绝
+            symlink(outside.join("secret.txt"), root.join("escape_file.txt")).unwrap();
+            assert_ne!(
+                run("escape_file.txt", true).unwrap(),
+                0,
+                "symlink file escape must fail"
+            );
+            // symlink 指向外部目录：经 symlink 目录访问外部文件必须拒绝
+            symlink(&outside, root.join("escape_dir")).unwrap();
+            assert_ne!(
+                run("escape_dir/secret.txt", true).unwrap(),
+                0,
+                "symlink dir escape must fail"
+            );
+            // 悬空 symlink 指向外部不存在路径：拒绝
+            symlink(outside.join("missing"), root.join("dangling")).unwrap();
+            assert_ne!(
+                run("dangling", true).unwrap(),
+                0,
+                "dangling symlink must fail"
+            );
+            // 对照：指向 preopen 内文件的 symlink 仍可正常打开（不误伤目录内合法链接）
+            symlink("test.txt", root.join("inside_link.txt")).unwrap();
+            assert_eq!(
+                run("inside_link.txt", true).unwrap(),
+                0,
+                "in-tree symlink should remain usable"
+            );
+        }
+
+        fs::remove_dir_all(&base).ok();
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! - 修正4：ConsensusHook trait（Standalone/Helix/Mcp 动态适配）
 
 pub mod manifest;
+pub mod network;
 pub mod permission;
 pub mod tool;
 pub mod registry;
@@ -21,6 +22,7 @@ pub mod metrics;
 #[cfg(feature = "hot-reload")]
 pub mod plugin_watcher;
 
+pub use network::NetworkPolicy;
 pub use manifest::{
     Manifest, ManifestIndex, Integrity, ForagingConfig, Permission, SecurityLevel,
     RequiresIdentity, PlatformSupport,
